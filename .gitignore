@@ -8,3 +8,6 @@ tools/csharp/**/obj/
 # bench-net 基准工程：构建产物与临时压测结果
 tools/**/target/
 tools/**/load-*.txt
+
+# 回归报告（tools/regression.ps1 产出）
+/artifacts/

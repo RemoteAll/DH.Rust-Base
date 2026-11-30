@@ -6,8 +6,10 @@ pub mod config; // 配置项（对应 DH.NCore Setting/Configuration）
 pub mod excel; // Excel（.xlsx）读写：导出 / 导入模板 / 读回用户填写（纯 Rust，多项目共用）
 #[cfg(feature = "fileman")]
 pub mod fileman; // 文件管理（浏览/上传下载/编辑/压缩解压/搜索；Pek.RAgent 与 Pek.RPanlServer 共用）
+pub mod hcs30x; // HCS30x 载荷层（明文 fix / 32 位跳码 / 判别位 / 计数器的拆分合并；不含 RF 时序与位序）
 pub mod io; // 加了pub之后为公共模块可以为外部调用
 pub mod json; // JSON 值读取小工具（第三方接口响应解析；Option 语义）
+pub mod keeloq; // KeeLoq 分组密码（HCS30x 跳码遥控 / RKE：64 位密钥、528 轮；32 位跳码与 64 位分组两种口径）
 pub mod lock; // 键控锁（KeyedLock：主后端跨进程互斥 + 进程内兜底 + 故障自动降级/恢复通知；后端由使用方实现）
 pub mod logs;
 #[cfg(feature = "patch")]
@@ -16,6 +18,7 @@ pub mod patch;
 pub mod plugin; // 插件包格式 + 插件源目录签名（Ed25519；Pek.RAgent 与 Pek.RPanlServer 共用）
 pub mod random; // 安全随机（OS 熵；令牌/密钥等安全凭证）
 pub mod ratelimit; // 固定窗口限流（通用计数引擎；进程内存储可替换 Redis；HTTP 策略见 pek_rwaf::throttle）
+pub mod rolling_code; // 滚动码防重放校验器（配合 keeloq：前跳/迟到/重放/超窗/失败锁定；位图零分配）
 #[cfg(feature = "secret")]
 pub mod secret; // 可逆加密（AES-256-GCM；敏感值“防直读”存储；配置密码/凭据场景，见模块文档）
 #[cfg(feature = "service")]
