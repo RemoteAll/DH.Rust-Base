@@ -233,6 +233,32 @@ pub fn local_port(config_path: &Path) -> u16 {
 /// 星尘默认控制端口（Rust 版 5501；C# 版为 5500，`local_port` 会优先取配置里的值）。
 pub const DEFAULT_AGENT_PORT: u16 = 5501;
 
+// ── 子服务**自己的**配置里应有的两项（每个接入星尘的项目都要有，键名/默认值统一在这里） ──
+//
+// 各项目自己写键名与默认端口 → 口径必然漂移；统一从本库取，模板只需贴一次 [`CONFIG_SNIPPET`]。
+
+/// 子服务配置里的键名：星尘本地控制端口
+pub const CONFIG_KEY_PORT: &str = "StarAgentPort";
+/// 子服务配置里的键名：本服务在星尘里注册的名字（留空 = 用程序名）
+pub const CONFIG_KEY_SERVICE: &str = "StarAgentService";
+
+/// 可直接贴进项目配置（TOML）的标准片段（含注释）。
+pub const CONFIG_SNIPPET: &str = concat!(
+    "# 星尘（Pek.RAgent）本地控制端口 —— 后台「重启服务」靠它调 GET /RestartService\n",
+    "# 安装脚本会根据星尘 Config/StarAgent.config 的 <LocalPort> 自动写入；也可以手工改\n",
+    "# 手工改成非 5501 后，程序不再自动更正（只在日志提示与星尘实际端口不一致）；热加载生效\n",
+    "StarAgentPort = 5501\n",
+    "\n",
+    "# 本服务在星尘里注册的子服务名；留空 = 用程序名\n",
+    "# 名字不对时重启接口会列出星尘当前托管的所有服务名；热加载生效\n",
+    "StarAgentService = \"\"\n",
+);
+
+/// 配置里的端口是否仍是默认值（= 用户没手改）→ 决定运行期探测到真实端口时要不要回写。
+pub fn is_default_port(port: u16) -> bool {
+    port == DEFAULT_AGENT_PORT
+}
+
 // ———— 配置解析：端口 / TLS / 回环明文放行 ————
 //
 // 与 Zig 版（`zzig/src/staragent.zig`）保持**同一口径**，供 HTTP 通道的调用方使用：
@@ -1094,5 +1120,22 @@ mod tests {
             ensure_loopback_plain(&after).expect("幂等"),
             PatchResult::Already
         );
+    }
+
+    /// 标准配置片段：两个键都在，且默认值与 `DEFAULT_AGENT_PORT` 同步（改一个忘另一个会让判定失效）。
+    #[test]
+    fn config_snippet_matches_defaults() {
+        assert!(CONFIG_SNIPPET.contains(CONFIG_KEY_PORT));
+        assert!(CONFIG_SNIPPET.contains(CONFIG_KEY_SERVICE));
+        let expect = format!("{CONFIG_KEY_PORT} = {DEFAULT_AGENT_PORT}");
+        assert!(CONFIG_SNIPPET.contains(&expect), "{CONFIG_SNIPPET}");
+    }
+
+    /// 只有默认端口才算「未手改」——运行期据此决定是否回写探测到的端口。
+    #[test]
+    fn is_default_port_only_for_default() {
+        assert!(is_default_port(DEFAULT_AGENT_PORT));
+        assert!(!is_default_port(DEFAULT_AGENT_PORT + 1));
+        assert!(!is_default_port(0));
     }
 }
