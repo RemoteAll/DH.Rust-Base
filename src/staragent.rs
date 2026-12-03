@@ -233,6 +233,156 @@ pub fn local_port(config_path: &Path) -> u16 {
 /// 星尘默认控制端口（Rust 版 5501；C# 版为 5500，`local_port` 会优先取配置里的值）。
 pub const DEFAULT_AGENT_PORT: u16 = 5501;
 
+// ———— 配置解析：端口 / TLS / 回环明文放行 ————
+//
+// 与 Zig 版（`zzig/src/staragent.zig`）保持**同一口径**，供 HTTP 通道的调用方使用：
+// 星尘开了 `<Tls>true</Tls>` 后，本机用 `http://127.0.0.1:端口` 调控制接口会拿到 301，
+// 只有 `PlainAllowLoopbackPrefixes` 里列出的前缀（仅回环对端生效）才走明文不跳转。
+// 走 UDP RPC 的调用方（`operate` / `restart_program`）不受 TLS 影响，无需关心这些。
+
+/// 星尘的放行配置项名（默认值 `/ipdb`：本机 IP 库镜像内置项，不可关）。
+pub const PLAIN_LOOPBACK_TAG: &str = "PlainAllowLoopbackPrefixes";
+/// 旧/别名写法（早期文档与脚本用过）。
+pub const PLAIN_LOOPBACK_TAG_LEGACY: &str = "plain_allow_loopback_prefixes";
+/// 子服务调星尘所需的前缀（`/ipdb` 为内置项，始终保留）。
+pub const PLAIN_LOOPBACK_PREFIXES: [&str; 3] = ["/ipdb", "/RestartService", "/star"];
+
+/// 星尘配置里与「本地接口可达性」相关的部分。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerConfig {
+    /// 配置文件路径（`None` = 没找到）
+    pub path: Option<PathBuf>,
+    /// `<LocalPort>`；0 = 没读到
+    pub local_port: u16,
+    /// `<Tls>true</Tls>`：该端口拒收明文（明文请求会被 301 到 HTTPS）
+    pub tls: bool,
+    /// 已放行回环明文（前缀表里同时含 `/RestartService` 与 `/star`）
+    pub loopback_plain: bool,
+}
+
+/// 前缀表（`;` `,` 或换行分隔，去空白）里是否含某项（全等比较）。
+pub fn has_prefix(list: &str, want: &str) -> bool {
+    list.split([';', ',', '\n']).any(|p| p.trim() == want)
+}
+
+/// 合并前缀：`/ipdb;/RestartService;/star` 在前，保留用户额外项并去重。
+fn merge_prefixes(raw: &str) -> String {
+    let mut out: Vec<String> = PLAIN_LOOPBACK_PREFIXES.iter().map(|s| s.to_string()).collect();
+    for p in raw.split([';', ',', '\n']) {
+        let t = p.trim();
+        if t.is_empty() || out.iter().any(|x| x == t) {
+            continue;
+        }
+        out.push(t.to_string());
+    }
+    out.join(";")
+}
+
+/// `<tag>...</tag>` 之间内容的字节区间（`start..end`）。
+fn tag_span(text: &str, tag: &str) -> Option<(usize, usize)> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    Some((start, end))
+}
+
+/// 解析星尘配置文本（`path` 由调用方填入）。
+pub fn parse_server_config(path: Option<&Path>, text: &str) -> ServerConfig {
+    let local_port = tag_text(text, "LocalPort")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let tls = tag_text(text, "Tls")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let loopback_plain = [PLAIN_LOOPBACK_TAG, PLAIN_LOOPBACK_TAG_LEGACY]
+        .iter()
+        .find_map(|tag| tag_text(text, tag))
+        .map(|raw| has_prefix(&raw, "/RestartService") && has_prefix(&raw, "/star"))
+        .unwrap_or(false);
+    ServerConfig {
+        path: path.map(Path::to_path_buf),
+        local_port,
+        tls,
+        loopback_plain,
+    }
+}
+
+/// 定位并解析星尘配置（找不到时返回 `path=None`、`local_port=0`）。
+pub fn locate_server_config(hint: Option<&Path>) -> ServerConfig {
+    let Some(path) = locate_config(hint) else {
+        return ServerConfig::default();
+    };
+    let Ok(text) = read_config(&path) else {
+        return ServerConfig {
+            path: Some(path),
+            ..Default::default()
+        };
+    };
+    parse_server_config(Some(&path), &text)
+}
+
+/// 星尘开了 TLS、但还没放行回环明文 —— 此时调 HTTP 控制接口只会拿到 301。
+pub fn need_loopback_plain(cfg: &ServerConfig) -> bool {
+    cfg.tls && !cfg.loopback_plain
+}
+
+/// 把放行前缀写进星尘配置文本（**幂等**）：
+/// 已有该项 → 合并到值里（不插重复标签）；已有旧写法 → 同样处理；都没有 → 插在根结束标签前。
+pub fn add_loopback_plain_text(text: &str) -> String {
+    for tag in [PLAIN_LOOPBACK_TAG, PLAIN_LOOPBACK_TAG_LEGACY] {
+        if let Some((start, end)) = tag_span(text, tag) {
+            let raw = &text[start..end];
+            if has_prefix(raw, "/RestartService") && has_prefix(raw, "/star") {
+                return text.to_string();
+            }
+            let merged = merge_prefixes(raw);
+            return format!("{}{}{}", &text[..start], merged, &text[end..]);
+        }
+    }
+    let line = format!(
+        "<{PLAIN_LOOPBACK_TAG}>{}</{PLAIN_LOOPBACK_TAG}>",
+        PLAIN_LOOPBACK_PREFIXES.join(";")
+    );
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    if let Some(i) = text
+        .rfind("</StarAgent>")
+        .or_else(|| text.rfind("</Config>"))
+    {
+        return format!("{}{}  {}{}{}", &text[..i], eol, line, eol, &text[i..]);
+    }
+    format!("{text}{eol}{line}{eol}")
+}
+
+/// 修补星尘配置的结果（调用方据此给不同文案）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchResult {
+    /// 配置里已有必需前缀，未改动文件
+    Already,
+    /// 已合并并写回（原文件已备份为 `<path>.bak`）
+    Patched,
+    /// 找不到配置文件
+    NoConfig,
+}
+
+/// 把放行回环明文写进星尘配置（**幂等**，写前自动留 `.bak`）。
+/// 只改配置，**不会重启星尘** —— 需由调用方提示「重启星尘一次使放行生效」。
+pub fn ensure_loopback_plain(cfg: &ServerConfig) -> Result<PatchResult, String> {
+    let Some(path) = cfg.path.as_deref() else {
+        return Ok(PatchResult::NoConfig);
+    };
+    if !path.is_file() {
+        return Ok(PatchResult::NoConfig);
+    }
+    let text = read_config(path)?;
+    let patched = add_loopback_plain_text(&text);
+    if patched == text {
+        return Ok(PatchResult::Already);
+    }
+    write_config(path, &patched)?;
+    Ok(PatchResult::Patched)
+}
+
 /// 定位星尘配置：环境变量 `STARAGENT_CONFIG` → 常见安装目录（Rust 版优先，C# 版目录只在最后）。
 ///
 /// 只解析**运行中**那一套的配置才算数，但本函数无法探测进程，故按安装目录顺序兜底；
@@ -872,5 +1022,77 @@ mod tests {
         };
         let e2 = render_entry(&no_env, Path::new("/opt/demo"), Path::new("/opt/demo"));
         assert!(e2.contains("Environments=\"\""));
+    }
+
+    /// 默认值 `/ipdb` 不算「已放行回环明文」——必须同时含 `/RestartService` 与 `/star`。
+    #[test]
+    fn server_config_default_ipdb_is_not_enough() {
+        let text = "<StarAgent>\n  <LocalPort>5501</LocalPort>\n  <Tls>true</Tls>\n  <PlainAllowLoopbackPrefixes>/ipdb</PlainAllowLoopbackPrefixes>\n</StarAgent>\n";
+        let cfg = parse_server_config(None, text);
+        assert_eq!(cfg.local_port, 5501);
+        assert!(cfg.tls);
+        assert!(!cfg.loopback_plain);
+        assert!(need_loopback_plain(&cfg));
+    }
+
+    /// 已有该项时**合并值**，不能插第二个同名标签（否则配置里出现两份）。 回归：默认模板就带 `/ipdb`。
+    #[test]
+    fn add_loopback_merges_into_existing_tag() {
+        let text = "<StarAgent>\n  <PlainAllowLoopbackPrefixes>/ipdb</PlainAllowLoopbackPrefixes>\n</StarAgent>\n";
+        let out = add_loopback_plain_text(text);
+        assert!(out.contains("/ipdb;/RestartService;/star"));
+        assert_eq!(out.matches(PLAIN_LOOPBACK_TAG).count(), 2); // 开标签 + 闭标签各一次
+        assert!(parse_server_config(None, &out).loopback_plain);
+    }
+
+    /// 保留用户额外前缀，且重复调用幂等。
+    #[test]
+    fn add_loopback_keeps_extra_and_is_idempotent() {
+        let text = "<StarAgent><PlainAllowLoopbackPrefixes>/ipdb;/health</PlainAllowLoopbackPrefixes></StarAgent>";
+        let once = add_loopback_plain_text(text);
+        assert!(once.contains("/ipdb;/RestartService;/star;/health"));
+        assert_eq!(add_loopback_plain_text(&once), once);
+    }
+
+    /// 没有该项时插在根结束标签之前（兼容旧的 `</Config>` 根）。
+    #[test]
+    fn add_loopback_inserts_before_root_close() {
+        let out = add_loopback_plain_text("<StarAgent>\n  <LocalPort>5599</LocalPort>\n</StarAgent>\n");
+        let pos = out.find(PLAIN_LOOPBACK_TAG).expect("应插入");
+        assert!(pos < out.find("</StarAgent>").unwrap());
+        let cfg = parse_server_config(None, &out);
+        assert_eq!(cfg.local_port, 5599);
+        assert!(cfg.loopback_plain);
+
+        let legacy = add_loopback_plain_text("<Config><LocalPort>5500</LocalPort></Config>");
+        assert!(legacy.find(PLAIN_LOOPBACK_TAG).unwrap() < legacy.find("</Config>").unwrap());
+    }
+
+    /// 文件级：写入后原文件留 `.bak`，且幂等（第二次 Already）。
+    #[test]
+    fn ensure_loopback_patches_file_and_backs_up() {
+        let dir = std::env::temp_dir().join(format!("star-loopback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建目录");
+        let cfg_path = dir.join("StarAgent.config");
+        std::fs::write(
+            &cfg_path,
+            "<StarAgent>\n  <Tls>true</Tls>\n  <PlainAllowLoopbackPrefixes>/ipdb</PlainAllowLoopbackPrefixes>\n</StarAgent>\n",
+        )
+        .expect("写配置");
+        let cfg = locate_server_config(Some(&cfg_path));
+        assert!(need_loopback_plain(&cfg));
+        assert_eq!(
+            ensure_loopback_plain(&cfg).expect("修补"),
+            PatchResult::Patched
+        );
+        assert!(PathBuf::from(format!("{}.bak", cfg_path.display())).is_file());
+        let after = locate_server_config(Some(&cfg_path));
+        assert!(after.loopback_plain);
+        assert!(!need_loopback_plain(&after));
+        assert_eq!(
+            ensure_loopback_plain(&after).expect("幂等"),
+            PatchResult::Already
+        );
     }
 }
