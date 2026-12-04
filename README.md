@@ -246,6 +246,78 @@ dhrust::logs::use_console_options(true, true);
 - 队列积压超过 1024 条时丢弃新日志（对齐 DH.NCore，防磁盘故障时内存无界）；
 - 备份清理对齐 DH.NCore：空闲 5 秒检查目录、超量删除最旧的（提示行随下一批写入、大小千分位），候选文件全满（1023 个）时放弃本批写入。
 
+## 部署目录与配置规范（所有 Rust 项目统一，2026-12-04 固化）
+
+> 这一节是**唯一口径**。新增项目照抄；存量项目按 `tools/check-rust-conventions.ps1` 审计整改。
+> 背景（用户原话）：「你的脚本以及日志等就不是和其他的一样么？感觉没有一个统一的规范，一个项目一个搞法」
+> 「像这种是不是可以在 DH.RustBase 中固化下来，这样子所有的项目都完全按同样的规范规则」
+> 「日志肯定是在项目目录下而不是在影子目录下的」「所有的都要有配置文件，要简单方便，直接项目目录下搞定」。
+
+### 1. 目录约定（部署根 = base）
+
+```
+<root>/                 ← 部署根（= 星尘工作目录 = 安装脚本 -AddService 的第 3 个参数）
+├─ bin/                 程序（打包/升级只替换这里）
+├─ Config/              全部配置（Admin.toml / Database.toml / Waf.toml / Sms.toml / Deploy.toml / keys/）
+├─ Log/                 日志（默认位置，可在配置里改 log_dir）
+├─ Data/                数据库与上传（默认 SQLite 落这里）
+└─ wwwroot/             前端静态资源（有 Web 面的项目）
+```
+
+**base 一律用 `dhrust::io::app_base_dir(&["XXX_BASE"])` 解析**：环境变量 → `<root>/bin/<exe>` 的上级 →
+非影子 exe 目录 → 工作目录。**不要**用 `std::env::current_dir()` 当部署根。
+
+**为什么必须跳过影子目录**：星尘（StarAgent）影子模式运行 `shadow/<名>-<hash>/<exe>`，重启即轮换删除；
+base 若落在影子里，日志与数据库会**每次重启整批消失**。`is_shadow_dir()` 判定任意一段路径名为 `shadow`。
+
+### 2. 日志初始化（必须）
+
+```rust
+let base = dhrust::io::app_base_dir(&["MYAPP_BASE"]);
+// 从配置读 log_dir（None / 空 = 默认 {base}/Log）；相对路径按 base 解析
+let log_dir = dhrust::logs::bridge::init_from_config(&base, cfg.log_dir.as_deref(), true, dhrust::logs::LogLevel::Info);
+log::info!("运行目录：日志={}", log_dir.display());
+```
+
+- **必须走 `logs::bridge::init` / `init_from_config`**：它们会安装 `log` 门面桥接。
+  `init_console_and_file` **不装桥接**——项目里用 `log::info!` 会**静默全部丢弃**（2026-12-04 实测踩到）。
+- `log_dir` 是配置项，不是硬编码：绝对路径直接用，相对路径按 base 拼接，空 → `{base}/Log`。
+- 启动时把 **日志目录 + 配置目录 + 前端目录** 打进日志，并把 `Config/` 下每个配置文件
+  标 `已有` / `缺`（配置清单），运维不用到处找。
+
+### 3. 配置兼容（升级不丢内容）
+
+1. **读取兼容**：配置结构体 `#[derive(Deserialize)]` 必须配 `#[serde(default)]`（结构级或字段级），
+   新增字段一律 `Option<T>` + `#[serde(default)]` —— 旧文件缺新字段照样能加载。
+   反例：加一个必填字段 = 老部署升级后直接起不来。
+2. **写回保内容**：面板/API 保存配置必须用
+   `dhrust::config::toml::parse_document()` 读成文档 → 只改用户点的键 → `doc.to_string()` 写回
+   （`backup_and_write` 自动 `.bak`）。**不要**「反序列化成 struct 再整体 `to_string`」——
+   那会丢注释、丢未知键、丢其它项目/版本写的字段。
+3. 值未变化就不写（避免"只改一项"被误判成"整份配置都改了 → 需要重启"）。
+
+### 4. 安装器约定
+
+- 星尘注册：`-AddService <服务名> <程序绝对路径> <部署根> "--base <部署根>"`
+  （第 3 参数是**工作目录**，第 4 参数保证影子模式下 base 仍是部署根）。
+- 安装脚本负责创建 `bin / Config / Log / Data`，并把 `Config/Deploy.toml`（服务名/目录/监听/日志目录）写出来；
+  结尾必须**打印日志目录与最新日志文件**（没有就写「尚未生成」）。
+- 升级只替换 `bin/`，`Config/` 与 `Data/` 原样保留。
+
+### 5. 自检（每个项目都要有）
+
+`tools/check-rust-conventions.ps1`（UTF-8 **with BOM**）按下列规则扫 `src/**/*.rs`：
+
+| 规则 | 判定 | 说明 |
+|---|---|---|
+| R1 | FAIL | 出现 `init_console_and_file(` |
+| R1b | FAIL | 用 `log::*` 但仓库没有 `bridge::init` / `init_logging` / `install_log_bridge` |
+| R2 | WARN | `std::env::current_dir()` 当 base（确属 cwd 语义则加 `// audit-allow: R2`） |
+| R3 | WARN | 名字像配置的结构体缺 `#[serde(default)]` |
+| R4 | WARN | 代码里手工拼 `shadow/` 当数据目录 |
+
+接入 `tools/regression.ps1` 作为一个阶段；也可 `-RepoPath G:\Code\Rust -All` 跨仓巡检（**只报告不改**）。
+
 ## 互操作校验
 
 `scripts/interop.ps1` 会成对调用 Rust 示例与 C# 工具（引用 DH.NCore NuGet 包），验证：

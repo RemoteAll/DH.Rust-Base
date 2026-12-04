@@ -474,6 +474,8 @@ fn process_head() -> String {
     if let Some(base_dir) = &base_dir {
         let _ = write!(head, "#BaseDirectory: {base_dir}\r\n");
     }
+    // audit-allow: R2 —— 这里输出进程当前目录到日志头（对齐 C# GetHead），
+    // 不是部署根；部署根由调用方传入 base_dir。
     if let Ok(cwd) = std::env::current_dir() {
         let cwd_text = cwd.display().to_string();
         // 对齐 C#：当前目录与基准目录一致时不输出

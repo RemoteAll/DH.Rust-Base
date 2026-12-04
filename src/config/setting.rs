@@ -265,6 +265,8 @@ impl Setting {
 
     /// 使用进程环境（当前目录、可执行文件名）执行默认值补全。
     fn apply_defaults_from_env(&mut self) {
+        // audit-allow: R2 —— 这里只是把「用户给的相对路径」按启动目录绝为绝对（cwd 语义），
+        // 不是部署根；部署根本身由调用方用 `io::app_base_dir` 解析后传入。
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let app_name = std::env::current_exe()
             .ok()
