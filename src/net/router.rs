@@ -386,6 +386,16 @@ impl Router {
             }
         }
         if path_matched {
+            // **SPA 站点**：浏览器直接访问/刷新一个「只注册了 POST 的路径」（典型是 `/login`）
+            // 时请求方法是 GET —— 以前这里直接 405，前端页面就变成「Method Not Allowed」。
+            // GET/HEAD 一律交给 fallback（SPA 回退会返回 index.html，接口路径由 spa_excludes 排除）。
+            let readonly = ctx.req.method.eq_ignore_ascii_case("GET")
+                || ctx.req.method.eq_ignore_ascii_case("HEAD");
+            if readonly {
+                if let Some(fallback) = &self.fallback {
+                    return (fallback)(ctx).await;
+                }
+            }
             return HttpOutcome::Response(HttpResponse::text(405, "Method Not Allowed"));
         }
         if let Some(fallback) = &self.fallback {
