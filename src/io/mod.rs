@@ -748,6 +748,7 @@ pub fn base_from_exe(exe: &Path) -> Option<PathBuf> {
 /// assert!(!dhrust::io::is_shadow_dir(Path::new("/opt/app")));
 /// ```
 pub fn app_base_dir(env_names: &[&str]) -> PathBuf {
+    // 1) 显式指定（`--base` / 环境变量）—— 最可信
     for name in env_names {
         if let Ok(dir) = std::env::var(name) {
             let dir = dir.trim();
@@ -760,14 +761,70 @@ pub fn app_base_dir(env_names: &[&str]) -> PathBuf {
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = base_from_exe(&exe) {
+    let exe = std::env::current_exe().ok().map(|e| lexical_normalize(&e));
+
+    // 2) `<root>/bin/<exe>` —— 最可靠的部署布局
+    if let Some(exe) = &exe {
+        if let Some(root) = deploy_root_from_bin(exe) {
+            return root;
+        }
+    }
+
+    // 3) 工作目录。**排在影子上溯之前**：星尘的影子目录是 `<部署根>/../shadow/<名>-<hash>/`，
+    //    与部署根**同级**（如部署根 `/opt/app`、影子 `/opt/shadow/app-1a2b3c4d`），
+    //    从影子路径上溯只能得到 `/opt`，不是部署根。而星尘把工作目录设为部署根
+    //    （或 `<root>/bin`），这才是可靠线索（2026-12-04 现场实测）。
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd = lexical_normalize(&cwd);
+        if !is_shadow_dir(&cwd) {
+            if let Some(root) = deploy_root_from_bin(&cwd.join("__probe__")) {
+                return root;
+            }
+            return cwd;
+        }
+    }
+
+    // 4) 兜底：影子路径上溯（只有当影子确实在部署根之下时才对，故放最后）
+    if let Some(exe) = &exe {
+        if let Some(dir) = base_from_exe(exe) {
             return dir;
         }
     }
 
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     lexical_normalize(&cwd)
+}
+
+/// 按「`<root>/bin/<exe>`」布局取部署根；其它形态返回 `None`。
+///
+/// # 参数
+/// - `path`：可执行文件路径（或 `<目录>/<占位>`，只要上一级目录名是 `bin` 即可）。
+///
+/// # 返回值
+/// `<root>`；目录名不是 `bin`、或上级落在影子目录里时返回 `None`。
+///
+/// ```
+/// use std::path::Path;
+/// assert_eq!(
+///     dhrust::io::deploy_root_from_bin(Path::new("/opt/app/bin/app")),
+///     Some(std::path::PathBuf::from("/opt/app"))
+/// );
+/// assert_eq!(dhrust::io::deploy_root_from_bin(Path::new("/opt/app/app")), None);
+/// ```
+pub fn deploy_root_from_bin(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if !parent
+        .file_name()
+        .map(|n| n.eq_ignore_ascii_case("bin"))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let root = parent.parent()?;
+    if is_shadow_dir(root) {
+        return None;
+    }
+    Some(root.to_path_buf())
 }
 
 // ————— 安全替换（2026-10-03 下沉：Pek.RAgent deploy 的“运行中文件替换”语义；2026-10-09 收编三处消费方统一）—————
