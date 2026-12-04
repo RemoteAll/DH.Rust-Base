@@ -254,8 +254,17 @@ fn write_batch(shared: &Shared, writer: &mut WriterState, batch: &[String]) {
         if shared.open_errors.load(Ordering::Relaxed) >= MAX_OPEN_ERRORS {
             return;
         }
-        if std::fs::create_dir_all(&shared.dir).is_err() {
-            shared.open_errors.fetch_add(1, Ordering::Relaxed);
+        if let Err(e) = std::fs::create_dir_all(&shared.dir) {
+            let n = shared.open_errors.fetch_add(1, Ordering::Relaxed);
+            // **只在首次失败时提示**（防刷屏）：此前这里完全静默，现场表现为
+            // 「装好了却看不到日志、也没有任何说明」（2026-12-04）。
+            if n == 0 {
+                eprintln!(
+                    "[日志] 无法创建日志目录 {}：{e} —— 文件日志将写不出来；\
+                     请用 `--base <可写目录>` / 环境变量指定部署根，或在配置里改 log_dir",
+                    shared.dir.display()
+                );
+            }
             return;
         }
         match OpenOptions::new().create(true).append(true).open(&target) {
@@ -270,8 +279,15 @@ fn write_batch(shared: &Shared, writer: &mut WriterState, batch: &[String]) {
                 }
                 *file_guard = Some(file);
             }
-            Err(_) => {
-                shared.open_errors.fetch_add(1, Ordering::Relaxed);
+            Err(e) => {
+                let n = shared.open_errors.fetch_add(1, Ordering::Relaxed);
+                if n == 0 {
+                    eprintln!(
+                        "[日志] 无法写入日志文件 {}：{e} —— 文件日志将写不出来；\
+                         请检查目录权限或把 log_dir 改到可写位置",
+                        target.display()
+                    );
+                }
                 return;
             }
         }

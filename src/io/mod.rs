@@ -605,6 +605,53 @@ mod app_base_dir_tests {
         std::env::remove_var(key);
         assert!(!is_shadow_dir(&got), "不应把影子目录当部署根：{got:?}");
     }
+
+    /// 部署根从 exe 路径推断：`<root>/bin/<exe>` → `<root>`。
+    #[test]
+    fn base_from_exe_finds_deploy_root() {
+        assert_eq!(
+            base_from_exe(Path::new("/opt/app/bin/app")),
+            Some(PathBuf::from("/opt/app"))
+        );
+        assert_eq!(
+            base_from_exe(Path::new("/opt/app/bin/app.exe")),
+            Some(PathBuf::from("/opt/app"))
+        );
+    }
+
+    /// **星尘影子模式**：`<root>/shadow/<名>-<hash>/<exe>` 必须上溯到 `<root>`
+    /// （否则 base 会退回工作目录，日志可能静默写不出来 —— 2026-12-04 现场）。
+    #[test]
+    fn base_from_exe_lifts_shadow_root() {
+        assert_eq!(
+            base_from_exe(Path::new("/opt/app/shadow/app-1a2b3c4d/app")),
+            Some(PathBuf::from("/opt/app"))
+        );
+        // Windows 形态
+        assert_eq!(
+            base_from_exe(Path::new("D:\\apps\\Svc\\shadow\\Svc-9f8e7d6c\\Svc.exe")),
+            Some(PathBuf::from("D:\\apps\\Svc"))
+        );
+        // 影子目录下的 bin/ 布局（升级包解到影子里）也取出实际根
+        assert_eq!(
+            base_from_exe(Path::new("/opt/app/shadow/app-1a2b3c4d/bin/app")),
+            Some(PathBuf::from("/opt/app"))
+        );
+    }
+
+    /// 普通目录（含名字带 shadow 字样的非影子形态）按父目录取，不误上溯。
+    #[test]
+    fn base_from_exe_plain_dir() {
+        assert_eq!(
+            base_from_exe(Path::new("/opt/app/app")),
+            Some(PathBuf::from("/opt/app"))
+        );
+        // `/data/shadow/iot` 的下一级不是 `<名>-<hex>`，不算影子形态
+        assert_eq!(
+            base_from_exe(Path::new("/data/shadow/iot/app")),
+            Some(PathBuf::from("/data/shadow/iot"))
+        );
+    }
 }
 
 /// 是否星尘**影子目录**（任一路径段名为 `shadow`，忽略大小写）。
@@ -618,13 +665,72 @@ pub fn is_shadow_dir(path: &Path) -> bool {
     })
 }
 
+/// 从「可执行文件路径」推断部署根（**纯函数**，便于测试与复用）。
+///
+/// 顺序：
+/// 1. `<root>/shadow/<名>-<hash>[/...]/<exe>`（星尘影子）→ 上溯去掉 `shadow/<名>-<hash>`，取 `<root>`；
+/// 2. `<root>/bin/<exe>` → 取 `<root>`；
+/// 3. 其余情况 → exe 所在目录（如 `/data/shadow/iot/app` 这种普通目录照常认父目录）。
+///
+/// **为什么影子要上溯而不是丢弃**：星尘影子模式下程序跑在
+/// `<root>/shadow/<名>-<hash>/<exe>`，重启即换 hash 并删旧目录；若因「是影子目录」
+/// 就丢弃这条线索退回工作目录，而工作目录恰好不可写（如 `/`、或星尘未设工作目录）时
+/// 日志会**静默写不出来**（2026-12-04 现场：业务系统装完看不到 Log/）。
+/// 影子形态里 `<root>` 是可从路径直接算出来的，必须用它。
+///
+/// # 参数
+/// - `exe`：可执行文件路径（通常 `std::env::current_exe()`；不存在于磁盘也可）。
+///
+/// # 返回值
+/// 推断出的部署根；无法推断时为 `None`。
+///
+/// ```
+/// use std::path::Path;
+/// // 部署布局：<root>/bin/<exe>
+/// assert_eq!(
+///     dhrust::io::base_from_exe(Path::new("/opt/app/bin/app")),
+///     Some(std::path::PathBuf::from("/opt/app"))
+/// );
+/// // 星尘影子布局：<root>/shadow/<名>-<hash>/<exe> → 仍然是 /opt/app
+/// assert_eq!(
+///     dhrust::io::base_from_exe(Path::new("/opt/app/shadow/app-1a2b3c4d/app")),
+///     Some(std::path::PathBuf::from("/opt/app"))
+/// );
+/// ```
+pub fn base_from_exe(exe: &Path) -> Option<PathBuf> {
+    let exe = lexical_normalize(exe);
+    // 1) 影子目录：`.../shadow/<名>-<hash>/...` → 去掉 shadow 段及其下一级
+    if let Some(root) = crate::upgrade::strip_shadow_dir(&exe) {
+        if !is_shadow_dir(&root) {
+            return Some(root);
+        }
+    }
+    let parent = exe.parent()?;
+    // 2) 部署根约定：`<root>/bin/<exe>`
+    let is_bin = parent
+        .file_name()
+        .map(|n| n.eq_ignore_ascii_case("bin"))
+        .unwrap_or(false);
+    if is_bin {
+        if let Some(root) = parent.parent() {
+            if !is_shadow_dir(root) {
+                return Some(root.to_path_buf());
+            }
+        }
+    }
+    // 3) exe 所在目录：走到这里说明**不是**可识别的星尘影子形态
+    //    （严格形态 `<名>-<hex>` 已在第 1 步被上溯），所以即便目录名叫 shadow 也可信
+    //    （例如 `/data/shadow/iot/app` 这种普通目录，不能因为名字含 shadow 就丢弃）。
+    Some(parent.to_path_buf())
+}
+
 /// **部署根解析（统一口径，各项目都该用它）**。
 ///
 /// 顺序：
 /// 1. 环境变量（按序，非空；**落在影子目录的一律跳过**）；
-/// 2. 可执行文件形如 `<部署根>/bin/<exe>` → 取 `<部署根>`；
-/// 3. 可执行文件所在目录（**非影子目录**时才用）；
-/// 4. 当前工作目录。
+/// 2. [`base_from_exe`]：`<root>/bin/<exe>` → `<root>`；`<root>/shadow/<名>-<hash>/<exe>` → `<root>`；
+///    其它非影子 exe 目录 → 该目录；
+/// 3. 当前工作目录。
 ///
 /// 为什么不用 [`base_dir`]：影子模式下 exe 在 `shadow/<名>-<hash>/`，
 /// 以「exe 所在目录」为 base 会把日志/配置写进影子目录（重启即丢，2026-12-04 现场）。
@@ -655,19 +761,8 @@ pub fn app_base_dir(env_names: &[&str]) -> PathBuf {
     }
 
     if let Ok(exe) = std::env::current_exe() {
-        let exe = lexical_normalize(&exe);
-        if let Some(parent) = exe.parent() {
-            // 部署根约定：`<root>/bin/<exe>` —— 影子目录下没有 bin/，自然被排除
-            if parent.file_name().map(|n| n.eq_ignore_ascii_case("bin")).unwrap_or(false) {
-                if let Some(root) = parent.parent() {
-                    if !is_shadow_dir(root) {
-                        return root.to_path_buf();
-                    }
-                }
-            }
-            if !is_shadow_dir(parent) {
-                return parent.to_path_buf();
-            }
+        if let Some(dir) = base_from_exe(&exe) {
+            return dir;
         }
     }
 
