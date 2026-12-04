@@ -69,6 +69,14 @@ pub fn spawn(req: &SpawnRequest) -> std::io::Result<Child> {
             if let Some(parent) = file.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // 轮转：单个输出文件超过 8 MiB 就保留一份 `.1` 后重开，
+            // 避免「每次都追加」把磁盘写满（子进程输出通常是启动期几行，正常远达不到）。
+            const MAX_LOG: u64 = 8 * 1024 * 1024;
+            if let Ok(meta) = std::fs::metadata(file) {
+                if meta.len() > MAX_LOG {
+                    let _ = std::fs::rename(file, file.with_extension("log.1"));
+                }
+            }
             let out = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
