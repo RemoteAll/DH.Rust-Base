@@ -175,10 +175,71 @@ pub fn install_tracing_bridge() {
 
 // ————— 一步初始化 —————
 
+/// 解析日志目录（**统一口径，各项目不要再自己拼**）。
+///
+/// 规则（与 Pek.RAgent / Pek.RPanlServer / HlktechIoT 一致）：
+/// 1. 配置里给了值 → 用它；**相对路径按 `base` 解析**（`Log` → `{base}/Log`）；
+/// 2. 配置为空 / 全空白 → `{base}/Log`。
+///
+/// # 参数
+/// - `base`：数据根目录（安装目录）。
+/// - `configured`：配置文件里的值（如 `Admin.toml` 的 `log_dir`），可空。
+///
+/// # 返回值
+/// 日志目录（绝对路径，目录本身在首次写入时自动创建）。
+///
+/// ```
+/// use std::path::Path;
+/// let base = Path::new("/opt/app");
+/// assert_eq!(dhrust::logs::bridge::resolve_dir(base, None),
+///            std::path::PathBuf::from("/opt/app/Log"));
+/// assert_eq!(dhrust::logs::bridge::resolve_dir(base, Some("  ")),
+///            std::path::PathBuf::from("/opt/app/Log"));
+/// assert_eq!(dhrust::logs::bridge::resolve_dir(base, Some("logs/today")),
+///            std::path::PathBuf::from("/opt/app/logs/today"));
+/// assert_eq!(dhrust::logs::bridge::resolve_dir(base, Some("/var/log/app")),
+///            std::path::PathBuf::from("/var/log/app"));
+/// ```
+pub fn resolve_dir(base: &Path, configured: Option<&str>) -> std::path::PathBuf {
+    match configured.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            let p = Path::new(v);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                base.join(p)
+            }
+        }
+        None => base.join("Log"),
+    }
+}
+
+/// 按配置初始化日志（`resolve_dir` + [`init`]），返回实际使用的目录。
+///
+/// 一行搞定「配置里的日志目录 → 装好 → 把真实路径打出来」：
+///
+/// ```no_run
+/// # use std::path::Path;
+/// let base = Path::new("/opt/app");
+/// let dir = dhrust::logs::bridge::init_from_config(base, None, true, dhrust::logs::LogLevel::Info);
+/// log::info!("运行目录：日志={}", dir.display());
+/// ```
+pub fn init_from_config(
+    base: &Path,
+    configured: Option<&str>,
+    use_console: bool,
+    level: LogLevel,
+) -> std::path::PathBuf {
+    let dir = resolve_dir(base, configured);
+    init(&dir, use_console, level);
+    dir
+}
+
 /// 一步初始化：控制台（自动着色）+ 按日文件 + `log`/`tracing` 桥接。
 ///
 /// # 参数
-/// - `dir`：日志目录（通常 `{base}/Log`，不存在会自动创建）。
+/// - `dir`：日志目录（通常 `{base}/Log`，不存在会自动创建）。**建议**先用
+///   [`resolve_dir`] / [`init_from_config`] 从配置解析，而不是各处自己拼路径。
 /// - `use_console`：是否同时输出到控制台。
 /// - `level`：dhrust 日志级别（推荐 [`LogLevel::Info`]）。
 pub fn init(dir: impl AsRef<Path>, use_console: bool, level: LogLevel) {
@@ -200,6 +261,30 @@ pub fn init(dir: impl AsRef<Path>, use_console: bool, level: LogLevel) {
 
 #[cfg(all(test, feature = "log-bridge"))]
 mod tests {
+    /// 日志目录解析：空值/空白 → `{base}/Log`；相对 → base 下；绝对 → 原样。
+    #[test]
+    fn resolve_dir_follows_convention() {
+        let base = std::path::Path::new("/opt/app");
+        assert_eq!(super::resolve_dir(base, None), base.join("Log"));
+        assert_eq!(super::resolve_dir(base, Some("   ")), base.join("Log"));
+        assert_eq!(super::resolve_dir(base, Some("logs/x")), base.join("logs/x"));
+        assert_eq!(
+            super::resolve_dir(base, Some("/var/log/app")),
+            std::path::PathBuf::from("/var/log/app")
+        );
+    }
+
+    /// `init_from_config` 返回实际使用的目录（便于调用方打日志）。
+    #[test]
+    fn init_from_config_returns_dir() {
+        let base = std::env::temp_dir().join("dhrust-logcfg-test");
+        let dir = super::init_from_config(&base, None, false, crate::logs::LogLevel::Info);
+        assert_eq!(dir, base.join("Log"));
+        let dir2 = super::init_from_config(&base, Some("mylogs"), false, crate::logs::LogLevel::Info);
+        assert_eq!(dir2, base.join("mylogs"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// 桥接幂等：重复安装不 panic，日志能写出去。
     #[test]
     fn init_is_idempotent() {

@@ -559,6 +559,10 @@ mod tests {
 /// 程序基础目录：环境变量（按序探测；非空优先，词法归一）→ 可执行文件目录 → 当前目录。
 ///
 /// 收编自 Pek.RAgent（`PEK_RAGENT_BASE`）与 HlkProductTool（`HLK_TOOL_BASE`）的同款实现（2026-10-03）。
+///
+/// **注意**：本函数在没设环境变量时返回**可执行文件所在目录**。星尘影子模式下 exe 在
+/// `/opt/shadow/<名>-<hash>/`，以它为准会把日志/配置写进会被轮换删除的影子目录 ——
+/// 需要「部署根」语义请用 [`app_base_dir`]（它识别 `<dir>/bin/<exe>` 并排除影子目录）。
 pub fn base_dir(env_names: &[&str]) -> PathBuf {
     for name in env_names {
         if let Ok(dir) = std::env::var(name) {
@@ -576,6 +580,99 @@ pub fn base_dir(env_names: &[&str]) -> PathBuf {
     }
 
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod app_base_dir_tests {
+    use super::*;
+
+    /// 影子目录识别：段名等于 shadow（忽略大小写），不是「包含 shadow 字样」。
+    #[test]
+    fn is_shadow_dir_matches_segment() {
+        assert!(is_shadow_dir(Path::new("/opt/app/shadow/Svc-1a2b")));
+        assert!(is_shadow_dir(Path::new("/opt/Shadow")));
+        assert!(is_shadow_dir(Path::new("shadow")));
+        assert!(!is_shadow_dir(Path::new("/opt/app")));
+        assert!(!is_shadow_dir(Path::new("/opt/shadowed/app")));
+    }
+
+    /// 环境变量指向影子目录时**必须跳过**，不能把它当部署根。
+    #[test]
+    fn app_base_dir_skips_shadow_env() {
+        let key = "DHRUST_TEST_APP_BASE";
+        std::env::set_var(key, "/opt/app/shadow/Svc-1a2b");
+        let got = app_base_dir(&[key]);
+        std::env::remove_var(key);
+        assert!(!is_shadow_dir(&got), "不应把影子目录当部署根：{got:?}");
+    }
+}
+
+/// 是否星尘**影子目录**（任一路径段名为 `shadow`，忽略大小写）。
+///
+/// 星尘（Pek.RAgent）影子模式会把程序复制到 `shadow/<名>-<hash>/` 运行；
+/// 该目录在重启时会换 hash 并删除旧目录 —— 所以**绝不能**把配置/日志/数据写进去。
+pub fn is_shadow_dir(path: &Path) -> bool {
+    path.components().any(|c| match c {
+        std::path::Component::Normal(s) => s.to_string_lossy().eq_ignore_ascii_case("shadow"),
+        _ => false,
+    })
+}
+
+/// **部署根解析（统一口径，各项目都该用它）**。
+///
+/// 顺序：
+/// 1. 环境变量（按序，非空；**落在影子目录的一律跳过**）；
+/// 2. 可执行文件形如 `<部署根>/bin/<exe>` → 取 `<部署根>`；
+/// 3. 可执行文件所在目录（**非影子目录**时才用）；
+/// 4. 当前工作目录。
+///
+/// 为什么不用 [`base_dir`]：影子模式下 exe 在 `shadow/<名>-<hash>/`，
+/// 以「exe 所在目录」为 base 会把日志/配置写进影子目录（重启即丢，2026-12-04 现场）。
+///
+/// # 参数
+/// - `env_names`：按序探测的环境变量名（如 `&["HLKTECH_IOT_BASE"]`）。
+///
+/// # 返回值
+/// 部署根目录（词法归一；不做存在性检查）。
+///
+/// ```
+/// use std::path::Path;
+/// assert!(dhrust::io::is_shadow_dir(Path::new("/opt/app/shadow/Svc-1a2b")));
+/// assert!(dhrust::io::is_shadow_dir(Path::new("/opt/Shadow")));
+/// assert!(!dhrust::io::is_shadow_dir(Path::new("/opt/app")));
+/// ```
+pub fn app_base_dir(env_names: &[&str]) -> PathBuf {
+    for name in env_names {
+        if let Ok(dir) = std::env::var(name) {
+            let dir = dir.trim();
+            if !dir.is_empty() {
+                let p = lexical_normalize(Path::new(dir));
+                if !is_shadow_dir(&p) {
+                    return p;
+                }
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        let exe = lexical_normalize(&exe);
+        if let Some(parent) = exe.parent() {
+            // 部署根约定：`<root>/bin/<exe>` —— 影子目录下没有 bin/，自然被排除
+            if parent.file_name().map(|n| n.eq_ignore_ascii_case("bin")).unwrap_or(false) {
+                if let Some(root) = parent.parent() {
+                    if !is_shadow_dir(root) {
+                        return root.to_path_buf();
+                    }
+                }
+            }
+            if !is_shadow_dir(parent) {
+                return parent.to_path_buf();
+            }
+        }
+    }
+
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    lexical_normalize(&cwd)
 }
 
 // ————— 安全替换（2026-10-03 下沉：Pek.RAgent deploy 的“运行中文件替换”语义；2026-10-09 收编三处消费方统一）—————
