@@ -53,8 +53,20 @@ pub fn cert_paths(base: &Path) -> (PathBuf, PathBuf) {
 /// # 返回值
 /// [`PanelCert`]；生成/加载失败返回可读错误（调用方应告警并**明确降级**为 HTTP，不要静默）。
 pub fn ensure_pem(base: &Path) -> Result<PanelCert, String> {
+    ensure_pem_with(base, &[])
+}
+
+/// 同 [`ensure_pem`]，但把调用方给的额外 SAN（域名 / 公网 IP）写进证书。
+///
+/// **为什么需要它**：默认 SAN 只有回环 + 本机网卡 IPv4。云主机（阿里云 ECS 等）
+/// 的公网 IP 是 NAT 映射，**不在网卡上**，于是用公网 IP 访问时证书名不匹配；
+/// 再叠加“未导入信任”就表现为浏览器拒绝所有 `fetch`（`ERR_CERT_AUTHORITY_INVALID`）。
+/// 调用方把实际访问用的 IP/域名传进来即可。
+///
+/// 注意：证书**已存在时不会重签**（避免每次启动换证书）；要生效必须先 `renew_with`。
+pub fn ensure_pem_with(base: &Path, extra_sans: &[String]) -> Result<PanelCert, String> {
     let (cert_path, key_path) = cert_paths(base);
-    let generated = super::tls::ensure_self_signed_cert(&cert_path, &key_path, &[])
+    let generated = super::tls::ensure_self_signed_cert(&cert_path, &key_path, extra_sans)
         .map_err(|e| format!("生成面板证书失败（{}）：{e}", cert_path.display()))?;
     let (cert_pem, key_pem) = super::tls::load_pem(&cert_path, &key_path)
         .map_err(|e| format!("加载面板证书失败（{}）：{e}", cert_path.display()))?;
@@ -74,9 +86,21 @@ pub fn ensure_pem(base: &Path) -> Result<PanelCert, String> {
 /// # 返回值
 /// 新的 [`PanelCert`]。
 pub fn renew(base: &Path) -> Result<PanelCert, String> {
+    renew_with(base, &[])
+}
+
+/// 同 [`renew`]，重签时带上调用方的额外 SAN。
+///
+/// # 参数
+/// - `base`：部署根目录。
+/// - `extra_sans`：额外域名 / IP（去重、去空由 `ensure_self_signed_cert` 负责）。
+///
+/// # 返回值
+/// 新的 [`PanelCert`]。
+pub fn renew_with(base: &Path, extra_sans: &[String]) -> Result<PanelCert, String> {
     let (cert_path, key_path) = cert_paths(base);
     super::tls::reset_cert(&cert_path, &key_path).map_err(|e| format!("删除旧证书失败：{e}"))?;
-    ensure_pem(base)
+    ensure_pem_with(base, extra_sans)
 }
 
 /// 证书 PEM 原文（面板「下载证书」用；文件不存在时**顺带生成**，省掉"先启用再下载"的来回）。
