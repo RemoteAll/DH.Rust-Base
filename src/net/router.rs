@@ -160,6 +160,19 @@ impl Ctx {
             .map(|v| v.trim().eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     }
+
+    /// 表单优先、其次查询串的字段（**大小写不敏感**）。
+    ///
+    /// 对应 C#「`[FromForm]` 参数 + 查询串也能传」的常见写法：POST 表单与 GET 查询串
+    /// 用同一个键名取值，且键名大小写不敏感（前端可能把它改写成 `AppId` / `appid`）。
+    pub fn value_ci(&self, name: &str) -> Option<&str> {
+        self.form_value_ci(name).or_else(|| {
+            self.query
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        })
+    }
 }
 
 fn find_value<'a>(list: &'a [(String, String)], name: &str) -> Option<&'a str> {

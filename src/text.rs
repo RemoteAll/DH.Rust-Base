@@ -322,6 +322,23 @@ pub fn mask_secret(value: &str, head: usize, tail: usize) -> String {
     format!("{front}****{back}")
 }
 
+/// 保留前 `keep` 个字符 + 省略号（脱敏展示：令牌前缀、账号等）。
+///
+/// 与 [`mask_secret`] 的区别：本函数不要求首尾同时保留、也不固定用 `****`，
+/// 而是「前缀 + 调用方指定的省略文本」（如面板 `前6位…`、日志 `前20位...`）。
+///
+/// ```
+/// use dhrust::text::mask_prefix;
+///
+/// assert_eq!(mask_prefix("0123456789abcdef", 6, "…"), "012345…");
+/// assert_eq!(mask_prefix("abc", 6, "…"), "abc…");
+/// assert_eq!(mask_prefix("", 6, "…"), "…");
+/// ```
+pub fn mask_prefix(value: &str, keep: usize, ellipsis: &str) -> String {
+    let head: String = value.chars().take(keep).collect();
+    format!("{head}{ellipsis}")
+}
+
 /// 解析智能布尔文本（大小写不敏感）：
 /// `true/1/yes/on/是` → `true`，`false/0/no/off/否` → `false`，其余 `None`。
 ///
@@ -860,6 +877,16 @@ mod tests {
         assert_eq!(mask_secret("   ", 7, 4), "");
         // 多字节按字符计
         assert_eq!(mask_secret("口令口令口令口令", 2, 2), "口令****口令");
+    }
+
+    #[test]
+    fn mask_prefix_keeps_head_and_appends_ellipsis() {
+        assert_eq!(mask_prefix("0123456789abcdef", 6, "…"), "012345…");
+        // 短于 keep → 全显示 + 省略号（与调用方既有行为一致）
+        assert_eq!(mask_prefix("abc", 6, "…"), "abc…");
+        assert_eq!(mask_prefix("", 6, "…"), "…");
+        // 多字节按字符计
+        assert_eq!(mask_prefix("令牌令牌令牌令牌", 3, "..."), "令牌令...");
     }
 
     #[test]

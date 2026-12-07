@@ -27,6 +27,7 @@ pub mod sign;
 #[cfg(feature = "sso")]
 pub mod sso; // SSO/OIDC 通用件（PKCE / RS256+JWKS / SsoClient）：HLZX.EIP 当 IdP，其它 Rust 项目当 RP
 pub mod staragent; // 星尘（StarAgent）配置注册：影子模式条目的 upsert/移除（Pek.RPanlServer 与 HlktechIoT MQTT 共用）
+pub mod sync; // 锁中毒恢复（Mutex/RwLock 持有者 panic 后取回内部值继续运行；多消费方收编）
 #[cfg(feature = "term")]
 pub mod term; // 真 PTY 会话引擎（ConPTY/openpty；在线终端等服务端能力共用）
 pub mod text; // 通用文本小工具（按字符截断等；多消费方收编）
