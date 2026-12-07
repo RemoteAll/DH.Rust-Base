@@ -15,6 +15,7 @@ Pek 生态的 Rust 基础库，对应 C# 的 **DH.NCore**：为 Rust 项目提�
 | `ratelimit` | 固定窗口限流：`CounterStore` 抽象 + `WindowLimiter` + 分片进程内 `FixedWindowStore`（首次创建过期、可注入 Redis 共享计数） | `DH.RateLimter`（计数器部分） |
 | `lock` | **键控锁** `KeyedLock`：主后端（`LockBackend` trait，谁有能力谁实现）+ 进程内 `MemoryLock` 兜底 + **故障自动降级/恢复事件**（`LockEvent`，可接告警）；非阻塞 `try_acquire`、`Drop` 即释放 | — |
 | `sync` | **锁中毒恢复**：`lock`/`read`/`write` 把 `Mutex`/`RwLock` 的 poisoned 状态转为「取回内部值 + 告警」，避免持锁线程 panic 后该能力永久不可用 | — |
+| `upload` | **分片断点上传**（纯文件系统，不依赖解压库）：`upload_received`（已收字节/续传起点）、`upload_chunk`（按 `offset` 追加，收齐后原子落盘）、`upload_abort`；单片最大不限（限总量 2GB），供面板在线升级/文件管理共用 | — |
 | `threading` | 不可重入定时器、调度器、Cron 表达式 | `NewLife.Threading`（`TimerX`/`TimerScheduler`/`Cron`） |
 | `config` | 核心设置 `Setting`，读写 `Config/Core.config`（XML）/ `Core.json`；TOML 配置 `TomlConfig<T>`（feature `toml`，含 `save_with_arrays` 数组表同步）；TOML 回写件：`toml::{merge_missing_keys, apply_type_fixes, sync_array_of_tables, backup_and_write}` + **`escape_basic`（基本字符串转义，含换行/控制字符）/ `quote_key`（不安全键加引号）** | `NewLife.Setting` / `Configuration` |
 | `logs` | 分级日志：控制台/文本文件/复合输出、全局门面与 `info!` 等宏 | `NewLife.Log`（`XTrace`/`ILog`/`TextFileLog`/`ConsoleLog`/`CompositeLog`） |
