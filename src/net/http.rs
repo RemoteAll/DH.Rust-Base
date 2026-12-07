@@ -430,6 +430,12 @@ pub struct HttpServerOptions {
     /// 不必为自签证书去折腾 CA 导入；因为**只对 `127.0.0.1/::1` 放开**，非回环对端不受影响。
     /// 默认空 = 关闭（保持原有「全量 301」行为）。
     pub plain_allow_loopback_prefixes: Vec<String>,
+    /// **按路径前缀覆盖 `max_body_size`**（`(前缀, 上限字节)`，前缀比较大小写不敏感、取最长匹配）。
+    ///
+    /// 用途：面板类服务绝大多数接口只有小 JSON（如 256 KB），唯独「上传升级包 / 部署包」
+    /// 这类接口需要数 MB —— 全局放大等于给所有路径放开攻击面，按前缀精确放开才安全。
+    /// 默认空 = 全部路径用全局 `max_body_size`（行为不变）。
+    pub max_body_size_by_prefix: Vec<(String, usize)>,
 }
 
 impl std::fmt::Debug for HttpServerOptions {
@@ -450,6 +456,7 @@ impl std::fmt::Debug for HttpServerOptions {
                 "plain_allow_loopback_prefixes",
                 &self.plain_allow_loopback_prefixes.len(),
             )
+            .field("max_body_size_by_prefix", &self.max_body_size_by_prefix)
             .finish()
     }
 }
@@ -470,7 +477,27 @@ impl Default for HttpServerOptions {
             conn_stack_size: 0,
             https_redirect_port: None,
             plain_allow_loopback_prefixes: Vec::new(),
+            max_body_size_by_prefix: Vec::new(),
         }
+    }
+}
+
+impl HttpServerOptions {
+    /// 按请求路径取 body 上限：命中 [`Self::max_body_size_by_prefix`] 的**最长前缀**则用它的值，
+    /// 否则用全局 [`Self::max_body_size`]。
+    ///
+    /// 前缀比较**大小写不敏感**（与路由匹配口径一致）；等长时取后者（后配置优先）。
+    pub fn max_body_size_for(&self, path: &str) -> usize {
+        let mut best: Option<(usize, usize)> = None;
+        for (prefix, limit) in &self.max_body_size_by_prefix {
+            if crate::text::starts_with_ignore_ascii_case(path, prefix) {
+                let len = prefix.len();
+                if best.map(|(best_len, _)| len >= best_len).unwrap_or(true) {
+                    best = Some((len, *limit));
+                }
+            }
+        }
+        best.map(|(_, limit)| limit).unwrap_or(self.max_body_size)
     }
 }
 
@@ -1025,6 +1052,8 @@ async fn handle_http(
     };
 
     let (parts, body) = req.into_parts();
+    // 本路径的 body 上限（个别上传接口可按前缀放宽，其余路径仍用小上限）
+    let body_limit = options.max_body_size_for(parts.uri.path());
 
     // ———— 早拒（不读 body）————
     // ① 声明长度超限：直接 413（大 body 攻击一个字节都不用传）
@@ -1034,10 +1063,10 @@ async fn handle_http(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
     if let Some(len) = content_length {
-        if len > options.max_body_size as u64 {
+        if len > body_limit as u64 {
             return HttpResponse::text(
                 413,
-                format!("请求体过大（{len} > {} 字节）", options.max_body_size),
+                format!("请求体过大（{len} > {body_limit} 字节）"),
             )
             .into_hyper();
         }
@@ -1061,7 +1090,7 @@ async fn handle_http(
         }
     }
 
-    let body_bytes = match collect_body(body, options.max_body_size).await {
+    let body_bytes = match collect_body(body, body_limit).await {
         Ok(b) => b,
         Err(_) => return HttpResponse::text(413, "请求体过大").into_hyper(),
     };
@@ -1533,6 +1562,37 @@ fn push_json_value(out: &mut String, value: &serde_json::Value) {
 #[cfg(test)]
 mod envelope_tests {
     use super::*;
+
+    /// 按路径取 body 上限：最长前缀匹配、大小写不敏感、未命中回退全局值。
+    #[test]
+    fn max_body_size_uses_longest_matching_prefix() {
+        let mut options = HttpServerOptions::default();
+        options.max_body_size = 256 * 1024;
+        options.max_body_size_by_prefix = vec![
+            ("/panel/api/upgrade".to_string(), 8 * 1024 * 1024),
+            ("/panel".to_string(), 1024 * 1024),
+        ];
+        assert_eq!(
+            options.max_body_size_for("/Api/V1/AccessToken/GetAccessToken"),
+            256 * 1024,
+            "未命中前缀 → 全局上限"
+        );
+        assert_eq!(
+            options.max_body_size_for("/panel/api/accounts"),
+            1024 * 1024,
+            "命中短前缀"
+        );
+        assert_eq!(
+            options.max_body_size_for("/panel/api/upgrade"),
+            8 * 1024 * 1024,
+            "最长前缀优先"
+        );
+        assert_eq!(
+            options.max_body_size_for("/PANEL/API/UPGRADE"),
+            8 * 1024 * 1024,
+            "前缀比较大小写不敏感（与路由口径一致）"
+        );
+    }
 
     /// 失败信封：字段固定 `ok` / `message`，状态码透传。
     #[test]
