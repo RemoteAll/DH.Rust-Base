@@ -600,6 +600,26 @@ where
     ))
 }
 
+/// GET 请求流式落盘（同步版，**从 `offset` 续传**；内部创建临时 tokio 运行时）。
+///
+/// 用于**断点续传**：`offset` > 0 时发 `Range: bytes=<offset>-`，目标文件按同一偏移追加写入
+/// （不截断）。服务器不支持 `Range`（返回 200 而非 206）时返回错误，调用方应删掉半成品重新下。
+/// 超时（如 30s 内没下完）会返回「请求超时」，但**已写入的字节保留**——下次带上新的 offset 继续即可。
+pub fn blocking_download_to_file_at(
+    url: &str,
+    headers: &[(&str, &str)],
+    options: &HttpClientOptions,
+    dest: &Path,
+    offset: u64,
+) -> Result<FileDownloadResult, HttpClientError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| HttpClientError::new(format!("创建 tokio 运行时失败: {e}")))?;
+
+    rt.block_on(download_to_file_at(url, headers, options, dest, offset))
+}
+
 /// 重定向最大跳数（防循环）。
 const DOWNLOAD_MAX_REDIRECTS: usize = 5;
 
@@ -637,11 +657,18 @@ async fn download_inner<F>(
 where
     F: FnMut(u64, Option<u64>) -> bool,
 {
+    // offset > 0 时请求**剩余部分**（`Range: bytes=<offset>-`）；服务器不支持时下面会明确报错，
+    // 由调用方决定是否从 0 重下（否则会从中段错位覆盖，比直接报错更危险）。
+    let range = (offset > 0).then(|| format!("bytes={offset}-"));
     let mut current = url.to_string();
     for _ in 0..=DOWNLOAD_MAX_REDIRECTS {
         let target = parse_url(&current)?;
+        let mut hdrs: Vec<(&str, &str)> = headers.to_vec();
+        if let Some(r) = range.as_deref() {
+            hdrs.push(("Range", r));
+        }
         let (_sender, res) =
-            send_request(Method::GET, &target, headers, None, Vec::new(), options).await?;
+            send_request(Method::GET, &target, &hdrs, None, Vec::new(), options).await?;
         let status = res.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             let loc = res
@@ -652,6 +679,11 @@ where
                 .ok_or_else(|| HttpClientError::new("重定向响应缺少 Location 头".to_string()))?;
             current = resolve_redirect(&current, &loc)?;
             continue;
+        }
+        if offset > 0 && status != 206 {
+            return Err(HttpClientError::new(format!(
+                "服务器未按 Range 返回（HTTP {status}），无法断点续传：{current}"
+            )));
         }
         return handle_response_to_file(res, dest, offset, &mut on_progress).await;
     }
