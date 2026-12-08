@@ -511,7 +511,7 @@ pub async fn download_to_file_at(
 ) -> Result<FileDownloadResult, HttpClientError> {
     tokio::time::timeout(
         options.timeout,
-        download_inner(url, headers, options, dest, offset, |_, _| true),
+        download_inner(url, headers, options, dest, offset, None, |_, _| true),
     )
     .await
     .map_err(|_| HttpClientError::new(format!("请求超时（{}s）", options.timeout.as_secs())))?
@@ -543,7 +543,7 @@ pub async fn post_form_to_file(
             options,
         )
         .await?;
-        handle_response_to_file(res, dest, offset, |_, _| true).await
+        handle_response_to_file(res, dest, offset, None, |_, _| true).await
     })
     .await
     .map_err(|_| HttpClientError::new(format!("请求超时（{}s）", options.timeout.as_secs())))?
@@ -565,7 +565,7 @@ where
 {
     tokio::time::timeout(
         options.timeout,
-        download_inner(url, headers, options, dest, 0, on_progress),
+        download_inner(url, headers, options, dest, 0, None, on_progress),
     )
     .await
     .map_err(|_| HttpClientError::new(format!("请求超时（{}s）", options.timeout.as_secs())))?
@@ -620,6 +620,32 @@ pub fn blocking_download_to_file_at(
     rt.block_on(download_to_file_at(url, headers, options, dest, offset))
 }
 
+/// GET 请求流式落盘（同步版，**停滞判定**）：
+/// `options.timeout` 只用作等响应头的预算；读体期间只要还有数据进来就一直写，
+/// 连续 `stall` 无字节才失败。适合慢链路/跨境链路下的大包下载。
+pub fn blocking_download_to_file_at_stall(
+    url: &str,
+    headers: &[(&str, &str)],
+    options: &HttpClientOptions,
+    dest: &Path,
+    offset: u64,
+    stall: Duration,
+) -> Result<FileDownloadResult, HttpClientError> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| HttpClientError::new(format!("创建 tokio 运行时失败: {e}")))?;
+    rt.block_on(download_inner(
+        url,
+        headers,
+        options,
+        dest,
+        offset,
+        Some(stall),
+        |_, _| true,
+    ))
+}
+
 /// 重定向最大跳数（防循环）。
 const DOWNLOAD_MAX_REDIRECTS: usize = 5;
 
@@ -646,12 +672,105 @@ fn resolve_redirect(base_url: &str, location: &str) -> Result<String, HttpClient
     Ok(format!("{scheme}://{authority}{dir}{loc}"))
 }
 
+/// 读取响应体（**停滞判定**）：逐帧读，只要还有字节进来就一直读；
+/// 连续 `stall` 秒一帧都没有才报错。与响应体总大小、总时长无关。
+async fn read_body_stall(
+    mut stream: hyper::body::Incoming,
+    stall: Duration,
+) -> Result<Vec<u8>, HttpClientError> {
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        match tokio::time::timeout(stall, stream.frame()).await {
+            Err(_) => {
+                return Err(HttpClientError::new(format!(
+                    "读取停滞超过 {}s（已收 {} 字节）",
+                    stall.as_secs(),
+                    out.len()
+                )));
+            }
+            Ok(None) => break,
+            Ok(Some(Err(e))) => {
+                return Err(HttpClientError::new(format!("读取响应体失败: {e}")));
+            }
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    out.extend_from_slice(data);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// GET 请求（**停滞判定**，同步版）：`head_timeout` 只用于等响应头；
+/// 读体期间只要还有数据进来就一直读，连续 `stall` 无字节才失败。
+///
+/// 用途：慢链路/跨境链路拉清单等——不能按“总时长”判死（慢但一直在进展就不该失败）。
+pub fn blocking_get_stall(
+    url: &str,
+    headers: &[(&str, &str)],
+    head_timeout: Duration,
+    stall: Duration,
+) -> Result<HttpResponse, HttpClientError> {
+    let url = url.to_string();
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    offthread(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| HttpClientError::new(format!("创建 tokio 运行时失败: {e}")))?;
+        rt.block_on(async move {
+            let refs: Vec<(&str, &str)> = headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let target = parse_url(&url)?;
+            let opts = HttpClientOptions {
+                timeout: head_timeout,
+                ..Default::default()
+            };
+            let (_sender, res) = tokio::time::timeout(
+                head_timeout,
+                send_request(Method::GET, &target, &refs, None, Vec::new(), &opts),
+            )
+            .await
+            .map_err(|_| {
+                HttpClientError::new(format!(
+                    "等待响应超时（{}s 内未收到响应头）",
+                    head_timeout.as_secs()
+                ))
+            })??;
+            let status = res.status().as_u16();
+            let resp_headers: Vec<(String, String)> = res
+                .headers()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.as_str().to_string(),
+                        String::from_utf8_lossy(v.as_bytes()).to_string(),
+                    )
+                })
+                .collect();
+            let body = read_body_stall(res.into_body(), stall).await?;
+            Ok(HttpResponse {
+                status,
+                headers: resp_headers,
+                body,
+            })
+        })
+    })
+}
+
 async fn download_inner<F>(
     url: &str,
     headers: &[(&str, &str)],
     options: &HttpClientOptions,
     dest: &Path,
     offset: u64,
+    idle: Option<Duration>,
     mut on_progress: F,
 ) -> Result<FileDownloadResult, HttpClientError>
 where
@@ -685,7 +804,7 @@ where
                 "服务器未按 Range 返回（HTTP {status}），无法断点续传：{current}"
             )));
         }
-        return handle_response_to_file(res, dest, offset, &mut on_progress).await;
+        return handle_response_to_file(res, dest, offset, idle, &mut on_progress).await;
     }
     Err(HttpClientError::new(format!(
         "重定向次数过多（>{DOWNLOAD_MAX_REDIRECTS} 跳）: {url}"
@@ -699,6 +818,7 @@ async fn handle_response_to_file<F>(
     res: hyper::Response<hyper::body::Incoming>,
     dest: &Path,
     offset: u64,
+    idle: Option<Duration>,
     mut on_progress: F,
 ) -> Result<FileDownloadResult, HttpClientError>
 where
@@ -751,7 +871,21 @@ where
         f
     };
     let mut len: u64 = 0;
-    while let Some(frame) = body.frame().await {
+    loop {
+        // 停滞判定：只要还有帧进来就一直写；连续 idle 秒无数据才算失败
+        let next = match idle {
+            Some(d) => match tokio::time::timeout(d, body.frame()).await {
+                Err(_) => {
+                    return Err(HttpClientError::new(format!(
+                        "下载停滞超过 {}s（已收 {len} 字节）",
+                        d.as_secs()
+                    )));
+                }
+                Ok(v) => v,
+            },
+            None => body.frame().await,
+        };
+        let Some(frame) = next else { break };
         let frame = frame.map_err(|e| HttpClientError::new(format!("读取响应体失败: {e}")))?;
         if let Some(data) = frame.data_ref() {
             tokio::io::AsyncWriteExt::write_all(&mut file, data)
