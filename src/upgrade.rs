@@ -106,6 +106,13 @@ pub fn mark_failed(path: &Path) -> Option<PathBuf> {
 }
 
 /// 备份目标文件到 `<名>.bak-<时间戳>`（替换前保留旧程序；失败返回原因）。
+///
+/// **备份后自动收敛：同名历史备份只保留最近 1 份**（见 [`prune_backups`]）。
+///
+/// 为什么收敛：DH.IOT / HaiLinXCom / DH.CentralControl / HlkAICrm 等项目的升级流程都调本函数，
+/// 旧口径下每次升级都新增一份、从不清理 → 程序目录积累几十份旧程序（每个十几 MB）。
+/// 用户口径（2026-12-08）：「我记得本身上传的升级文件就是存在的，为什么还需要额外备份呢？」
+/// 保留最近 1 份（= 上一版本）足够回滚，其余清理。
 pub fn backup_file(path: &Path) -> Result<PathBuf, String> {
     if !path.is_file() {
         return Err(format!("要备份的文件不存在：{}", path.display()));
@@ -113,6 +120,8 @@ pub fn backup_file(path: &Path) -> Result<PathBuf, String> {
     let stamp = crate::times::now_local_ms_text().replace([' ', ':', '-', '.'], "");
     let bak = PathBuf::from(format!("{}.bak-{stamp}", path.display()));
     std::fs::copy(path, &bak).map_err(|e| format!("备份失败（{}）：{e}", path.display()))?;
+    // 收敛历史备份（刚创建的这份时间戳最新，会被保留）
+    let _ = prune_backups(path, 1);
     Ok(bak)
 }
 
@@ -1608,6 +1617,39 @@ mod tests {
         assert!(bak.is_file());
         assert_eq!(std::fs::read(&bak).expect("读备份"), b"MZ-old");
         assert!(backup_file(&dir.join("nope")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `backup_file` 自带收敛：历史备份只留最新 1 份（各项目升级都调它，不能无限累积）。
+    #[test]
+    fn backup_file_keeps_only_newest() {
+        let dir = tmp_dir("bak1");
+        let f = dir.join("app.exe");
+        std::fs::write(&f, b"MZ-cur").expect("写当前程序");
+        for stamp in ["20261101000000001", "20261102000000002"] {
+            std::fs::write(dir.join(format!("app.exe.bak-{stamp}")), b"old").expect("写旧备份");
+        }
+        std::fs::write(dir.join("app.exe.bak-notes.txt"), b"keep").expect("写干扰项");
+
+        let bak = backup_file(&f).expect("备份成功");
+        let left: Vec<String> = {
+            let mut v: Vec<String> = std::fs::read_dir(&dir)
+                .expect("列目录")
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("app.exe.bak-"))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            left,
+            vec![
+                bak.file_name().unwrap().to_string_lossy().into_owned(),
+                "app.exe.bak-notes.txt".to_string(),
+            ],
+            "只保留刚生成的备份 + 非数字后缀干扰项"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
