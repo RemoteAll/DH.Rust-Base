@@ -116,6 +116,74 @@ pub fn backup_file(path: &Path) -> Result<PathBuf, String> {
     Ok(bak)
 }
 
+/// 清理程序目录里的历史副本，按前缀收集纯数字时间戳后缀的文件。
+fn collect_stamped(path: &Path, sep: &str) -> Vec<(String, PathBuf)> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}{sep}");
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            let stamp = fname.strip_prefix(&prefix)?.trim();
+            // 必须是纯数字时间戳，避免误删用户的 `x.bak-说明.txt`
+            if stamp.is_empty() || !stamp.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            if !e.path().is_file() {
+                return None;
+            }
+            Some((stamp.to_string(), e.path()))
+        })
+        .collect()
+}
+
+/// 清理 `<路径>.bak-<时间戳>` 历史备份，**只保留最新 `keep` 个**（`keep = 0` 全清）。
+///
+/// 为什么要这个：`backup_file` 每次升级都在程序目录留一份旧程序（单个十几 MB），
+/// 没有清理策略时长期运行会累积几十个备份（实测某节点 20+ 个、数百 MB），
+/// 既占磁盘也让运维误以为「升级要很久」。
+///
+/// 只认「后缀全是数字」的备份名（`YYYYMMDDHHMMSSmmm`），用户自己建的
+/// `<名>.bak-notes.txt` 之类一律不动。返回被删除的文件（按删除顺序，新 → 旧）。
+pub fn prune_backups(path: &Path, keep: usize) -> Vec<PathBuf> {
+    let mut items = collect_stamped(path, ".bak-");
+    // 时间戳定长（YYYYMMDDHHMMSSmmm），字典序即时间序 → 倒序取最新
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut removed = Vec::new();
+    for (_, p) in items.into_iter().skip(keep) {
+        if std::fs::remove_file(&p).is_ok() {
+            removed.push(p);
+        }
+    }
+    removed
+}
+
+/// 清理程序目录里**全部**历史副本：`<名>.bak-<时间戳>` 与 `<名>.old-<时间戳>`。
+///
+/// 用户口径（2026-12-08）：「我记得本身上传的升级文件就是存在的，为什么还需要额外备份呢？」
+/// —— 回退依据应当是**升级包仓库**里的历史包（面板可见、按 `KEEP_RECENT` 自动裁剪），
+/// 不是程序目录里散落的副本。所以升级不再额外备份，历史遗留的副本在这里收敛掉。
+///
+/// `.old-` 是 Windows 替换时给运行中的旧程序“改名让位”产生；进程退出前可能删不掉，
+/// 因此启动时再清一次（`keep_backups` 一般传 0）。
+pub fn prune_stale_copies(path: &Path, keep_backups: usize) -> Vec<PathBuf> {
+    let mut removed = prune_backups(path, keep_backups);
+    for (_, p) in collect_stamped(path, ".old-") {
+        if std::fs::remove_file(&p).is_ok() {
+            removed.push(p);
+        }
+    }
+    removed
+}
+
 /// 影子模式下 `current_exe()` 指向 `shadow/` 里的**运行副本**；本函数取它对应的**源程序**路径。
 ///
 /// audit-allow: R4 —— 本模块就是「影子目录判定与还原」的实现处（外加单测），
@@ -690,7 +758,15 @@ pub fn replace_file_with(
         while i <= retries {
             let from = if via_temp { temp.as_path() } else { src };
             match std::fs::rename(from, dst) {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    // 让位文件（`<目标>.old-<时间戳>`）在新程序就位后就没用了：
+                    // 目标未被占用（影子模式/源程序）时能直接删；非影子模式下旧 exe 仍被
+                    // 运行中的进程持有，Windows 会拒绝删除 —— 留给启动时 `prune_stale_copies` 清。
+                    if let Some(old) = backup.as_ref() {
+                        let _ = std::fs::remove_file(old);
+                    }
+                    return Ok(());
+                }
                 Err(e) => {
                     last = e.to_string();
                     if !via_temp && is_cross_device(&e) {
@@ -1532,6 +1608,85 @@ mod tests {
         assert!(bak.is_file());
         assert_eq!(std::fs::read(&bak).expect("读备份"), b"MZ-old");
         assert!(backup_file(&dir.join("nope")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 备份清理：只留最新 N 个；纯数字时间戳才认，用户自己的 `x.bak-说明.txt` 不动。
+    #[test]
+    fn prune_backups_keeps_newest_only() {
+        let dir = tmp_dir("prune-bak");
+        let f = dir.join("app.exe");
+        std::fs::write(&f, b"MZ-cur").expect("写当前程序");
+        for stamp in [
+            "20261026100029054",
+            "20261027134464961",
+            "20261106111417832",
+            "20261111151543545",
+            "20261113091006994",
+        ] {
+            std::fs::write(dir.join(format!("app.exe.bak-{stamp}")), b"MZ-old").expect("写备份");
+        }
+        // 干扰项：非数字后缀、名字不匹配
+        std::fs::write(dir.join("app.exe.bak-notes.txt"), b"keep").expect("写干扰项");
+        std::fs::write(dir.join("other.exe.bak-20261111111111111"), b"keep").expect("写干扰项");
+
+        let removed = prune_backups(&f, 2);
+        assert_eq!(removed.len(), 3, "5 个备份保留 2 个，应删 3 个");
+        let left: Vec<String> = {
+            let mut v: Vec<String> = std::fs::read_dir(&dir)
+                .expect("列目录")
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("app.exe.bak-"))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(
+            left,
+            vec![
+                "app.exe.bak-20261111151543545".to_string(),
+                "app.exe.bak-20261113091006994".to_string(),
+                "app.exe.bak-notes.txt".to_string(),
+            ],
+            "应保留最新两个 + 非数字后缀的干扰项"
+        );
+        assert!(dir.join("other.exe.bak-20261111111111111").is_file(), "别人的备份不动");
+        // keep = 0 全清（只清本程序的数字备份）
+        assert_eq!(prune_backups(&f, 0).len(), 2);
+        assert!(dir.join("app.exe.bak-notes.txt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 历史副本统一清理：`.bak-*` 按 keep 保留，`.old-*`（Windows 让位文件）一律清。
+    #[test]
+    fn prune_stale_copies_clears_bak_and_old() {
+        let dir = tmp_dir("stale");
+        let f = dir.join("app.exe");
+        std::fs::write(&f, b"MZ-cur").expect("写当前程序");
+        for stamp in ["20261101000000001", "20261102000000002"] {
+            std::fs::write(dir.join(format!("app.exe.bak-{stamp}")), b"bak").expect("写 bak");
+            std::fs::write(dir.join(format!("app.exe.old-{stamp}")), b"old").expect("写 old");
+        }
+        std::fs::write(dir.join("app.exe.bak-notes.txt"), b"keep").expect("写干扰项");
+
+        // keep = 1：保留最新 1 个 bak，其余 bak + 全部 old 清掉
+        let removed = prune_stale_copies(&f, 1);
+        assert_eq!(removed.len(), 3, "1 个旧 bak + 2 个 old 应被清");
+        assert!(
+            dir.join("app.exe.bak-20261102000000002").is_file(),
+            "最新 bak 保留"
+        );
+        assert!(
+            !dir.join("app.exe.old-20261102000000002").exists(),
+            "old 一律清"
+        );
+        assert!(dir.join("app.exe.bak-notes.txt").is_file());
+        assert!(f.is_file(), "当前程序不动");
+
+        // keep = 0：连最新 bak 也清（程序目录不留副本）
+        assert_eq!(prune_stale_copies(&f, 0).len(), 1);
+        assert!(!dir.join("app.exe.bak-20261102000000002").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
