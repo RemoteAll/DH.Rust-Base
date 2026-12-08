@@ -232,6 +232,36 @@ pub fn strip_shadow_dir(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// 部署时「受保护配置」判定（对齐 C# `DeployService.IsProtectedDeployPath`）。
+///
+/// 命中任一即视为配置文件，**线上已存在时保留线上版本**（升级/覆盖部署不冲掉客户配置）：
+/// 1. 相对路径里**任意层级（不含文件名那层）**名为 `Data` / `Settings` 的目录；
+/// 2. 任意路径段含 `appsettings`（不区分大小写）。
+///
+/// 下沉自 Pek.RAgent `apppkg::is_protected_path` 与 DHDeploy.Agent.Rust
+/// `service::deploy::is_config_protected`（2026-12-08：两份实现逐字同构）。
+///
+/// `relative`：相对部署根目录的路径（`\` 或 `/` 分隔均可）。
+pub fn is_protected_deploy_path(relative: &str) -> bool {
+    if relative.trim().is_empty() {
+        return false;
+    }
+    let norm = relative.replace('\\', "/");
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty() {
+        return false;
+    }
+    // 末段是文件名，只有它之前的目录段参与 Data/Settings 判断
+    for seg in &segments[..segments.len() - 1] {
+        if seg.eq_ignore_ascii_case("Data") || seg.eq_ignore_ascii_case("Settings") {
+            return true;
+        }
+    }
+    segments
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("appsettings"))
+}
+
 /// 按**魔数**把升级包解到 `dest`：支持 `.zip` 与 `.tar.gz`（不看扩展名，改名也不会解错）。
 ///
 /// - zip：`PK\x03\x04` → `crate::zip::extract_zip`（已防目录穿越 / 占用文件安全替换）；
@@ -1209,6 +1239,22 @@ mod tests {
         assert!(!is_executable(b"PK\x03\x04"));
         assert!(!is_executable(b""));
         assert!(!is_executable(b"M"));
+    }
+
+    #[test]
+    fn protected_deploy_path_matches_csharp_rules() {
+        // Data / Settings 目录（任意层级，但末段是文件名不参与）
+        assert!(is_protected_deploy_path("Data/DH.db"));
+        assert!(is_protected_deploy_path("a/Settings/x.json"));
+        assert!(is_protected_deploy_path("appsettings.json"));
+        assert!(is_protected_deploy_path("config/AppSettings.Production.json"));
+        // 不该误伤
+        assert!(!is_protected_deploy_path(""));
+        assert!(!is_protected_deploy_path("App_Data/x.db"));
+        assert!(!is_protected_deploy_path("Data"), "只有文件名那一段不参与目录判断");
+        assert!(!is_protected_deploy_path("bin/app.dll"));
+        // Windows 分隔符同样处理
+        assert!(is_protected_deploy_path("Data\\Log.db"));
     }
 
     #[test]

@@ -389,6 +389,334 @@ pub fn pack_single_file_to_file(file: &Path, dest: &Path) -> std::io::Result<()>
     zip.finish()
 }
 
+// ————— 目录备份（按过滤规则打包 + 保留 N 份；feature `zip-extract`）—————
+//
+// 2026-12-08 下沉：Pek.RAgent `backup`（部署前备份）与 DHDeploy.Agent.Rust
+// `service::deploy`（覆盖部署前备份）此前各写一份「按 C# `CompressWithFilter` 规则
+// 过滤打包 + 保留 N 份」的实现，规则清单逐条相同；现统一到这里，差异用
+// [`BackupFilter`] 的附加项表达（本仓多 `bin/debug|release`、DHDeploy 多用户 NotBak 附加项）。
+
+/// 备份过滤规则（对齐 C# `DeployService.CompressWithFilter`）。
+///
+/// - `skip_dir_names`：任意层级按**目录名**精确匹配（不区分大小写），命中整棵跳过；
+/// - `skip_exts`：按扩展名（含点）匹配，命中文件跳过；
+/// - `skip_paths`：按「相对备份根目录的路径」前缀匹配（`x` 命中 `x` 与 `x/…`），
+///   用于 `Data/Log.db` 这类点名排除；
+/// - `max_file_bytes`：单文件超限跳过（备份要能在分钟级完成，不是灾难备份）；
+/// - `strict`：读取/写入失败时中止（`true`，部署前备份宁可不部署也不留残缺包）；
+///   `false` 时记一次 skipped 继续（对齐 DHDeploy 原语义）。
+#[derive(Debug, Clone)]
+pub struct BackupFilter {
+    /// 目录名黑名单（任意层级、按名称精确匹配）
+    pub skip_dir_names: Vec<String>,
+    /// 扩展名黑名单（含点，如 `.log`）
+    pub skip_exts: Vec<String>,
+    /// 相对路径黑名单（正斜杠、小写；按前缀匹配整棵子树）
+    pub skip_paths: Vec<String>,
+    /// 单文件大小上限（字节）
+    pub max_file_bytes: u64,
+    /// 遇 I/O 错误是否中止
+    pub strict: bool,
+}
+
+impl Default for BackupFilter {
+    /// C# `CompressWithFilter` 口径（`excludeDirs` / `excludeExts` / `excludePaths` / 100MB）。
+    fn default() -> Self {
+        Self {
+            skip_dir_names: [
+                "log",
+                "logs",
+                "temp",
+                "cache",
+                ".git",
+                ".vs",
+                "obj",
+                "node_modules",
+                "uploads",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            skip_exts: [
+                ".log",
+                ".tmp",
+                ".temp",
+                ".cache",
+                ".bak",
+                ".old",
+                ".db-wal",
+                ".db-shm",
+                ".db-journal",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            skip_paths: vec!["data/log.db".to_string()],
+            max_file_bytes: 100 * 1024 * 1024,
+            strict: false,
+        }
+    }
+}
+
+impl BackupFilter {
+    /// 默认规则（C# `CompressWithFilter` 口径）。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 追加一条相对路径排除项（去 `./`、`/` 前缀，`\` → `/`，小写；重复/空值忽略）。
+    pub fn add_path(&mut self, rel: impl AsRef<str>) {
+        let p = normalize_backup_rel(rel.as_ref());
+        if !p.is_empty() && !self.skip_paths.contains(&p) {
+            self.skip_paths.push(p);
+        }
+    }
+
+    /// 追加一条目录名排除项（不区分大小写，重复/空值忽略）。
+    pub fn add_dir_name(&mut self, name: impl AsRef<str>) {
+        let n = name.as_ref().trim();
+        if !n.is_empty() && !self.skip_dir_names.iter().any(|d| d.eq_ignore_ascii_case(n)) {
+            self.skip_dir_names.push(n.to_string());
+        }
+    }
+
+    /// 该相对路径（相对备份根目录、`/` 分隔、不含基础目录名）是否排除。
+    pub fn is_excluded(&self, rel: &str, is_dir: bool) -> bool {
+        let rel = rel.replace('\\', "/");
+        if rel.is_empty() {
+            return false;
+        }
+        let lower = rel.to_ascii_lowercase();
+        if self.skip_paths.iter().any(|p| {
+            lower == *p || (lower.len() > p.len() && lower.starts_with(p) && lower.as_bytes()[p.len()] == b'/')
+        }) {
+            return true;
+        }
+        if is_dir {
+            let name = lower.rsplit('/').next().unwrap_or("");
+            return self
+                .skip_dir_names
+                .iter()
+                .any(|d| name.eq_ignore_ascii_case(d));
+        }
+        if let Some(ext) = Path::new(&lower).extension() {
+            let dot = format!(".{}", ext.to_string_lossy());
+            return self.skip_exts.iter().any(|e| dot.eq_ignore_ascii_case(e));
+        }
+        false
+    }
+}
+
+/// 规范化备份排除路径（去 `./`、`/` 前缀，`\` → `/`，小写）。
+fn normalize_backup_rel(text: &str) -> String {
+    let mut s = text.trim().replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_string();
+    }
+    s.trim_start_matches('/').to_ascii_lowercase()
+}
+
+/// 备份打包统计。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackupStats {
+    /// 进入包的**文件**数（不含目录项）
+    pub files: usize,
+    /// 按排除规则或读取失败跳过的条目数
+    pub skipped: usize,
+    /// 进入包的文件总字节数
+    pub bytes: u64,
+}
+
+#[cfg(feature = "zip-extract")]
+fn backup_file_options() -> zip::write::SimpleFileOptions {
+    zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated)
+        .large_file(false)
+        .unix_permissions(0o644)
+}
+
+#[cfg(feature = "zip-extract")]
+fn pack_filtered_inner<W: Write + Seek>(
+    writer: W,
+    dir: &Path,
+    filter: &BackupFilter,
+    include_base: bool,
+    mut on_file: Option<&mut dyn FnMut(usize)>,
+) -> Result<(W, BackupStats), String> {
+    let mut zip = zip::ZipWriter::new(writer);
+    let opts = backup_file_options();
+    let base_name = if include_base {
+        dir.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if !base_name.is_empty() {
+        zip.add_directory(base_name.as_str(), opts)
+            .map_err(|e| format!("写备份目录条目失败（{base_name}）：{e}"))?;
+    }
+
+    let mut stats = BackupStats::default();
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
+    while let Some((cur, prefix)) = stack.pop() {
+        let rd = match std::fs::read_dir(&cur) {
+            Ok(v) => v,
+            Err(e) => {
+                if filter.strict {
+                    return Err(format!("读取目录失败（{}）：{e}", cur.display()));
+                }
+                stats.skipped += 1;
+                continue;
+            }
+        };
+        let mut entries: Vec<PathBuf> = rd.filter_map(|x| x.ok().map(|x| x.path())).collect();
+        entries.sort();
+        for path in entries {
+            let name = match path.file_name() {
+                Some(n) => n.to_string_lossy().to_string(),
+                None => continue,
+            };
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let archive_name = if base_name.is_empty() {
+                rel.clone()
+            } else {
+                format!("{base_name}/{rel}")
+            };
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(e) => {
+                    if filter.strict {
+                        return Err(format!("读取条目信息失败（{}）：{e}", path.display()));
+                    }
+                    stats.skipped += 1;
+                    continue;
+                }
+            };
+            if filter.is_excluded(&rel, meta.is_dir()) {
+                stats.skipped += 1;
+                continue;
+            }
+            if meta.is_dir() {
+                // 不写目录条目：解压时按需建父目录（与本模块既有打包语义一致）
+                stack.push((path, rel));
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            if meta.len() > filter.max_file_bytes {
+                stats.skipped += 1;
+                continue;
+            }
+            let mut f = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) => {
+                    if filter.strict {
+                        return Err(format!("打开文件失败（{}）：{e}", path.display()));
+                    }
+                    stats.skipped += 1;
+                    continue;
+                }
+            };
+            zip.start_file(archive_name.as_str(), opts)
+                .map_err(|e| format!("写备份条目失败（{archive_name}）：{e}"))?;
+            let written = std::io::copy(&mut f, &mut zip)
+                .map_err(|e| format!("写备份内容失败（{archive_name}）：{e}"))?;
+            stats.files += 1;
+            stats.bytes += written;
+            if let Some(cb) = on_file.as_mut() {
+                cb(stats.files);
+            }
+        }
+    }
+    let writer = zip
+        .finish()
+        .map_err(|e| format!("写出备份包失败：{e}"))?;
+    Ok((writer, stats))
+}
+
+/// 按过滤规则把目录打成 zip **流式写入目标文件**（deflate 压缩、先写临时无关；
+/// 失败时调用方负责删除半成品）。
+///
+/// - `include_base`：为 `true` 时归档内包含基础目录名（对齐 C# `ZipFile.CreateFromDirectory`）；
+/// - `on_file`：每打包一个文件回调一次「已打包文件数」（进度上报用）；
+/// - 不写目录条目（解压按需建父目录），与 [`pack_directory`] 的条目形态保持一致。
+#[cfg(feature = "zip-extract")]
+pub fn pack_directory_filtered_to_file(
+    dir: &Path,
+    filter: &BackupFilter,
+    include_base: bool,
+    dest: &Path,
+    on_file: Option<&mut dyn FnMut(usize)>,
+) -> Result<BackupStats, String> {
+    if !dir.is_dir() {
+        return Err(format!("要打包的目录不存在：{}", dir.display()));
+    }
+    let file = File::create(dest).map_err(|e| format!("创建备份文件失败（{}）：{e}", dest.display()))?;
+    let (file, stats) = pack_filtered_inner(file, dir, filter, include_base, on_file)?;
+    drop(file);
+    Ok(stats)
+}
+
+/// 按过滤规则把目录打成 zip（**内存版**，返回字节与统计）。
+#[cfg(feature = "zip-extract")]
+pub fn pack_directory_filtered(
+    dir: &Path,
+    filter: &BackupFilter,
+    include_base: bool,
+    on_file: Option<&mut dyn FnMut(usize)>,
+) -> Result<(Vec<u8>, BackupStats), String> {
+    if !dir.is_dir() {
+        return Err(format!("要打包的目录不存在：{}", dir.display()));
+    }
+    let cursor = std::io::Cursor::new(Vec::new());
+    let (cursor, stats) = pack_filtered_inner(cursor, dir, filter, include_base, on_file)?;
+    Ok((cursor.into_inner(), stats))
+}
+
+/// 保留目录下最近 `keep` 个匹配 `prefix` + `suffix` 的文件（按修改时间，新的在前），
+/// 删除其余；返回删除数。
+///
+/// 用于「同一应用只留 N 份部署前备份」。`prefix` 传空串表示不限前缀；
+/// `suffix` 按扩展名口径比较（不区分大小写，如 `.zip`）。
+pub fn prune_keep_newest(dir: &Path, prefix: &str, suffix: &str, keep: usize) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(prefix) || !name.to_ascii_lowercase().ends_with(&suffix.to_ascii_lowercase()) {
+            continue;
+        }
+        let Ok(meta) = e.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        found.push((meta.modified().unwrap_or(std::time::UNIX_EPOCH), p));
+    }
+    if found.len() <= keep {
+        return 0;
+    }
+    // 新的在前；同一时刻按文件名倒序，保证结果确定
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut removed = 0usize;
+    for (_, p) in found.into_iter().skip(keep) {
+        if std::fs::remove_file(&p).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// 统计 ZIP 中的文件条目数（不含目录项；无法解析/超过防御上限时返回 0，不回退报错）。
 pub fn count_file_entries(zip_path: &Path) -> std::io::Result<usize> {
     let mut f = std::fs::File::open(zip_path)?;
@@ -642,6 +970,118 @@ mod tests {
         use rand::Rng;
         let n: u32 = rand::thread_rng().gen();
         format!("{n:08x}")
+    }
+
+    #[test]
+    fn backup_filter_matches_csharp_rules() {
+        let f = BackupFilter::new();
+        assert!(f.is_excluded("Log", true));
+        assert!(f.is_excluded("a/b/Temp", true));
+        assert!(f.is_excluded("wwwroot/uploads", true));
+        assert!(f.is_excluded("app.log", false));
+        assert!(f.is_excluded("data/LOG.DB", false));
+        assert!(f.is_excluded("Data/app.db-wal", false));
+        assert!(f.is_excluded("Data/Log.db", false), "相对路径黑名单命中");
+        // 不该误伤
+        assert!(!f.is_excluded("App_Data", true));
+        assert!(!f.is_excluded("bin", true));
+        assert!(!f.is_excluded("appsettings.json", false));
+        assert!(!f.is_excluded("bin/app.dll", false));
+        assert!(!f.is_excluded("res/plugin.zip", false), "业务 zip 必须备份");
+
+        // 附加排除项：`bin` 整棵 + 目录名 `tmp`
+        let mut f2 = BackupFilter::new();
+        f2.add_path("bin");
+        f2.add_dir_name("tmp");
+        assert!(f2.is_excluded("bin/app.dll", false));
+        assert!(f2.is_excluded("bin/debug/x.pdb", false));
+        assert!(f2.is_excluded("a/tmp", true));
+        assert!(!f2.is_excluded("binder/x.dll", false), "前缀必须整段命中");
+    }
+
+    #[cfg(feature = "zip-extract")]
+    #[test]
+    fn pack_filtered_skips_rule_hits_and_oversize() {
+        let root = std::env::temp_dir().join(format!("zip-bk-{}", rand_suffix()));
+        let app = root.join("pkg");
+        std::fs::create_dir_all(app.join("Logs")).unwrap();
+        std::fs::create_dir_all(app.join("node_modules/x")).unwrap();
+        std::fs::create_dir_all(app.join("bin/Debug")).unwrap();
+        std::fs::create_dir_all(app.join("res")).unwrap();
+        std::fs::write(app.join("App.dll"), b"dll").unwrap();
+        std::fs::write(app.join("Data.db"), b"db").unwrap();
+        std::fs::write(app.join("run.log"), b"noise").unwrap();
+        std::fs::write(app.join("Logs/today.log"), b"noise").unwrap();
+        std::fs::write(app.join("node_modules/x/i.js"), b"noise").unwrap();
+        std::fs::write(app.join("bin/Debug/App.pdb"), b"noise").unwrap();
+        std::fs::write(app.join("res/plugin.zip"), b"zipdata").unwrap();
+
+        let mut filter = BackupFilter::new();
+        filter.add_path("bin/debug");
+        filter.strict = true;
+        let mut seen = 0usize;
+        let dest = root.join("out.zip");
+        let stats = pack_directory_filtered_to_file(
+            &app,
+            &filter,
+            false,
+            &dest,
+            Some(&mut |n| seen = n),
+        )
+        .unwrap();
+        assert_eq!(stats.files, 3, "只应有 App.dll / Data.db / res/plugin.zip");
+        assert_eq!(seen, 3, "进度回调应被逐个文件调用");
+        assert!(stats.bytes > 0);
+        assert_eq!(count_file_entries(&dest).unwrap(), 3);
+
+        let text = String::from_utf8_lossy(&std::fs::read(&dest).unwrap()).to_string();
+        assert!(text.contains("res/plugin.zip"));
+        assert!(!text.contains("run.log"));
+        assert!(!text.contains("App.pdb"));
+
+        // include_base：归档内带基础目录名
+        let (bytes, _) = pack_directory_filtered(&app, &filter, true, None).unwrap();
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        assert!(text.contains("pkg/App.dll"));
+
+        // 超限单文件被跳过
+        let mut tiny = BackupFilter::new();
+        tiny.max_file_bytes = 2;
+        let (_, st) = pack_directory_filtered(&app, &tiny, false, None).unwrap();
+        assert!(st.skipped > 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_keep_newest_respects_limit() {
+        let dir = std::env::temp_dir().join(format!("zip-prune-{}", rand_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, name) in [".backup-100.zip", ".backup-200.zip", ".backup-300.zip"]
+            .iter()
+            .enumerate()
+        {
+            let p = dir.join(name);
+            std::fs::write(&p, b"x").unwrap();
+            // 显式错开 mtime，避免同秒导致排序不确定
+            let t = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000 + i as u64);
+            let times = std::fs::FileTimes::new().set_modified(t);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+        std::fs::write(dir.join("keep.txt"), b"x").unwrap();
+
+        assert_eq!(prune_keep_newest(&dir, ".backup-", ".zip", 2), 1);
+        assert!(!dir.join(".backup-100.zip").exists(), "最旧的一份应被删除");
+        assert!(dir.join(".backup-200.zip").exists());
+        assert!(dir.join(".backup-300.zip").exists());
+        assert!(dir.join("keep.txt").exists(), "不匹配 prefix/suffix 的文件不动");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
