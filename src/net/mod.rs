@@ -41,6 +41,11 @@ pub mod http_client;
 pub mod listener;
 #[cfg(feature = "mqtt")]
 pub mod mqtt;
+/// `multipart/form-data` 解析（纯字节；无特性开关，零额外依赖）。
+///
+/// 文件上传接口对齐 C# `IFormFile` 的表单形态；收编 DH.IOT `hlktech-iot-web::util`
+/// 的三份同款实现，并修掉「lossy 转字符串后按字节偏移切片导致二进制错位」的缺陷。
+pub mod multipart;
 #[cfg(feature = "http-client")]
 pub mod openai;
 #[cfg(feature = "net")]
