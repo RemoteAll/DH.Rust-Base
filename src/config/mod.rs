@@ -13,7 +13,8 @@
 //!   缺键带注释补齐、类型容错、损坏备份重建、外部改动热加载），并**自动迁移同目录同名旧版 `.json`**
 //!   （写 TOML + 旧文件改名 `.json.bak`，各项目无需写迁移代码）。需要运维手工改的配置用它。
 //! - [`TomlConfigStore<T>`]（`feature = "toml"`）：在 `TomlConfig<T>` 之上补上**共享快照 + 文件句柄**
-//!   的常用编排（打开/保存/热加载/纯内存模式），供服务 Facade 直接复用。//! - Rust 读取 C# 写的配置文件、C# 读取 Rust 写的配置文件均保持兼容。
+//!   的常用编排（打开/保存/热加载/纯内存模式/后台热加载监视/串行原子更新），供服务 Facade 直接复用。
+//! - Rust 读取 C# 写的配置文件、C# 读取 Rust 写的配置文件均保持兼容。
 //!
 //! # 示例
 //!
@@ -43,7 +44,7 @@ mod toml_store;
 #[cfg(feature = "toml")]
 pub use toml_config::TomlConfig;
 #[cfg(feature = "toml")]
-pub use toml_store::TomlConfigStore;
+pub use toml_store::{TomlConfigStore, TomlConfigWatch};
 
 pub use file_config::{
     coerce_json, file_stamp, save_if_changed, save_value, Config, ConfigOptions, FileStamp,
