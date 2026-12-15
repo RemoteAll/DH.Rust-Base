@@ -3,6 +3,7 @@
 //! 与本模块 JSON 版 [`Config`](super::Config) 语义对齐、面向 TOML 格式复用：
 //! - [`parse_document`]：解析文本为可编辑文档（保留注释与排版）
 //! - [`merge_missing_keys`]：以示例模板补齐缺失配置项（连注释与键装饰一起带入）
+//! - [`restore_missing_comments`]：已有键整条无注释时按模板回填注释（不改值、不覆盖人工注释）
 //! - [`apply_type_fixes`]：把字段级容错（[`coerce_json`](super::coerce_json)）结果回写文档
 //! - [`unknown_keys`]：收集无法识别的配置项（键名拼错/放错 `[段]`，支持自由映射段豁免）
 //! - [`backup_and_write`]：先备份 `.bak` 再覆盖写入
@@ -196,6 +197,99 @@ pub fn merge_missing_keys(target: &mut Table, template: &Table) -> usize {
     }
 
     added
+}
+
+/// 给已有配置项回填模板注释（不改值、不覆盖已有注释），返回回填的条目数量。
+///
+/// 与 [`merge_missing_keys`] 分工：缺失键由前者连键带注释整体插入；本函数处理
+/// **键已存在但整条没有注释** 的历史文件（例如早期版本生成、手工重写或从旧配置
+/// 恢复出来的无注释文件），否则这类文件升级后永远不会重新出现模板注释。
+///
+/// 判定以「整条配置项」为单位：键上方注释与行内注释只要已有人工注释，就整体保留，
+/// 不混入模板注释（避免同一项出现两套说明）。模板项本身没有注释时不动。
+pub fn restore_missing_comments(target: &mut Table, template: &Table) -> usize {
+    let mut restored = 0;
+
+    for (key, tmpl_item) in template.iter() {
+        let Some(user_item) = target.get(key) else {
+            continue;
+        };
+
+        let user_has_comment = key_decor_has_comment(target, key) || item_decor_has_comment(user_item);
+        let tmpl_has_comment =
+            key_decor_has_comment(template, key) || item_decor_has_comment(tmpl_item);
+
+        if !user_has_comment && tmpl_has_comment {
+            copy_key_decor(target, template, key);
+            match (target.get_mut(key), tmpl_item) {
+                (Some(Item::Table(user_table)), Item::Table(tmpl_table)) => {
+                    if decor_has_comment(tmpl_table.decor()) {
+                        *user_table.decor_mut() = tmpl_table.decor().clone();
+                    }
+                }
+                (Some(Item::Value(user_value)), Item::Value(tmpl_value)) => {
+                    if decor_has_comment(tmpl_value.decor()) {
+                        *user_value.decor_mut() = tmpl_value.decor().clone();
+                    }
+                }
+                _ => {}
+            }
+            restored += 1;
+        }
+
+        if let (Some(Item::Table(user_table)), Item::Table(tmpl_table)) =
+            (target.get_mut(key), tmpl_item)
+        {
+            restored += restore_missing_comments(user_table, tmpl_table);
+        }
+    }
+
+    restored
+}
+
+/// 装饰（前后缀）中是否包含注释。
+fn decor_has_comment(decor: &toml_edit::Decor) -> bool {
+    decor
+        .prefix()
+        .into_iter()
+        .chain(decor.suffix())
+        .filter_map(|raw| raw.as_str())
+        .any(|text| text.contains('#'))
+}
+
+/// 键的装饰中是否包含注释（含点分键装饰）。
+fn key_decor_has_comment(table: &Table, key: &str) -> bool {
+    table.key(key).is_some_and(|k| {
+        decor_has_comment(k.leaf_decor()) || decor_has_comment(k.dotted_decor())
+    })
+}
+
+/// 条目自身装饰中是否包含注释（表头注释、值行内注释等）。
+fn item_decor_has_comment(item: &Item) -> bool {
+    match item {
+        Item::Table(table) => decor_has_comment(table.decor()),
+        Item::Value(value) => decor_has_comment(value.decor()),
+        _ => false,
+    }
+}
+
+/// 复制模板键装饰（仅模板该键确有注释时调用）。
+fn copy_key_decor(target: &mut Table, template: &Table, key: &str) {
+    let Some(tmpl_key) = template.key(key) else {
+        return;
+    };
+    if !(decor_has_comment(tmpl_key.leaf_decor()) || decor_has_comment(tmpl_key.dotted_decor())) {
+        return;
+    }
+    let Some(mut user_key) = target.key_mut(key) else {
+        return;
+    };
+    if decor_has_comment(tmpl_key.leaf_decor()) {
+        *user_key.leaf_decor_mut() = tmpl_key.leaf_decor().clone();
+    }
+    if decor_has_comment(tmpl_key.dotted_decor()) {
+        *user_key.dotted_decor_mut() = tmpl_key.dotted_decor().clone();
+    }
 }
 
 /// 统计表内叶子配置项数量（含嵌套子表）。
@@ -562,6 +656,54 @@ mod tests {
         let text = doc.to_string();
         assert!(text.contains("port = 59090"), "既有值不应被覆盖：{text}");
         assert!(text.contains("# 监听地址"), "注释应一并带入：{text}");
+    }
+
+    /// 已有键但整条没有注释时，要能回填模板注释；值保持不变，且二次执行幂等。
+    #[test]
+    fn restore_missing_comments_backfills_existing_keys_and_keeps_values() {
+        let example: DocumentMut =
+            "# 顶部说明\n\n[server]\n# 端口\nport = 0 # 行内端口\n# 地址\nbind = \"0.0.0.0\"\n"
+                .parse()
+                .unwrap();
+        let mut doc: DocumentMut =
+            "[server]\nport = 59090\nbind = \"127.0.0.1\"\n".parse().unwrap();
+
+        let restored = restore_missing_comments(doc.as_table_mut(), example.as_table());
+        assert!(restored >= 2, "两项都应回填注释：{restored}");
+
+        let text = doc.to_string();
+        assert!(text.contains("# 顶部说明"), "段头注释应回填：{text}");
+        assert!(text.contains("# 端口"), "键上注释应回填：{text}");
+        assert!(text.contains("# 行内端口"), "行内注释应回填：{text}");
+        assert!(text.contains("# 地址"), "另一键注释应回填：{text}");
+        assert!(text.contains("port = 59090"), "值不能被修改：{text}");
+        assert!(text.contains("bind = \"127.0.0.1\""), "值不能被修改：{text}");
+
+        let mut again: DocumentMut = text.parse().unwrap();
+        assert_eq!(
+            restore_missing_comments(again.as_table_mut(), example.as_table()),
+            0,
+            "回填后应幂等"
+        );
+    }
+
+    /// 已有人工注释的条目不能被模板注覆盖（只在「整条无注释」时回填）。
+    #[test]
+    fn restore_missing_comments_keeps_user_comments() {
+        let example: DocumentMut = "# 模板端口说明\nport = 0\n# 模板地址说明\nbind = \"0.0.0.0\"\n"
+            .parse()
+            .unwrap();
+        let mut doc: DocumentMut = "# 我自己的端口说明\nport = 1\nbind = \"127.0.0.1\"\n"
+            .parse()
+            .unwrap();
+
+        let restored = restore_missing_comments(doc.as_table_mut(), example.as_table());
+        assert_eq!(restored, 1, "只应回填 bind 一项：{restored}");
+
+        let text = doc.to_string();
+        assert!(text.contains("# 我自己的端口说明"), "人工注释必须保留：{text}");
+        assert!(!text.contains("# 模板端口说明"), "人工注释不能被覆盖：{text}");
+        assert!(text.contains("# 模板地址说明"), "无注释项应回填：{text}");
     }
 
     #[test]

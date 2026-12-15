@@ -3,7 +3,7 @@
 //! # 对应关系
 //! - `Config<T>`（[`super::Config`]）：JSON 配置，语义对齐 C# `Config<TConfig>`；
 //! - `TomlConfig<T>`（本类型）：**同样语义的 TOML 版**——TOML 可写注释，适合需要运维手工维护的配置；
-//!   缺失自动生成、缺失键**带注释**补齐、类型容错、损坏备份重建、外部改动热加载。
+//!   缺失自动生成、缺失键**带注释**补齐、**已有键缺注释时按模板回填**、类型容错、损坏备份重建、外部改动热加载。
 //!
 //! # 与 C# 的差异
 //! C# 没有 TOML 配置类；这里的补齐/容错/原子写全部复用本库既有管线
@@ -430,6 +430,11 @@ where
     if added > 0 {
         notes.push(format!("已按模板补齐 {added} 个缺失配置项"));
     }
+    // 1.1) 已有键缺注释：按模板回填（不改值、不覆盖已有注释）
+    let restored = dtoml::restore_missing_comments(doc.as_table_mut(), tpl_doc.as_table());
+    if restored > 0 {
+        notes.push(format!("已按模板回填 {restored} 处缺失注释"));
+    }
     // 2) 类型容错：以模板为类型基准（"32" → 32 等），并把修正值写回文档
     let file_json = dtoml::document_to_json(&doc)?;
     let (coerced, converted) = super::coerce_json(file_json.clone(), &tpl_json);
@@ -458,7 +463,7 @@ where
     let value: T = serde_json::from_value(coerced).map_err(|e| e.to_string())?;
     Ok((
         value,
-        added > 0 || converted || fixed > 0 || removed > 0,
+        added > 0 || restored > 0 || converted || fixed > 0 || removed > 0,
         doc.to_string(),
     ))
 }
@@ -474,6 +479,7 @@ fn render(template: &str, want: &Value, current: Option<&str>) -> Result<String,
         _ => tpl_doc.clone(),
     };
     dtoml::merge_missing_keys(doc.as_table_mut(), tpl_doc.as_table());
+    dtoml::restore_missing_comments(doc.as_table_mut(), tpl_doc.as_table());
     // 保存时同样把「模板里没有的键」删掉：否则 `load` 清掉了、下次 `save` 又从旧文本里带回来
     let stale_json = dtoml::document_to_json(&doc)?;
     let stale = dtoml::unknown_keys(&stale_json, &tpl_json, &[]);
@@ -537,6 +543,38 @@ mod tests {
         assert!(text.contains("name = \"\""), "缺失键应补齐：{text}");
         assert!(!text.contains("\"9\""), "类型不符应修正：{text}");
         assert!(cfg.take_notes().iter().any(|n| n.contains("类型不符")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 历史无注释配置在加载时要自动回填模板注释，值保持不变。
+    #[test]
+    fn commentless_existing_file_restores_template_comments_on_load() {
+        let dir = temp("comments");
+        let file = dir.join("a.toml");
+        std::fs::write(&file, "value = 9\nname = \"x\"\n").expect("写");
+
+        let mut cfg = TomlConfig::<Demo>::load(&file, TPL);
+        assert_eq!(cfg.value().value, 9);
+        assert_eq!(cfg.value().name, "x");
+
+        let text = std::fs::read_to_string(&file).expect("读");
+        assert!(text.contains("# 示例配置"), "模板标题注释应回填：{text}");
+        assert!(text.contains("# 数值项"), "模板字段注释应回填：{text}");
+        assert!(text.contains("value = 9"), "已有值不能改：{text}");
+        assert!(text.contains("name = \"x\""), "已有值不能改：{text}");
+        let notes = cfg.take_notes();
+        assert!(
+            notes.iter().any(|n| n.contains("缺失注释")),
+            "应提示已回填注释：{notes:?}"
+        );
+
+        // 再加载不应重复回填（文件已稳定）
+        let cfg2 = TomlConfig::<Demo>::load(&file, TPL);
+        assert!(
+            !cfg2.notes().iter().any(|n| n.contains("缺失注释")),
+            "第二次加载不应重复回填：{:?}",
+            cfg2.notes()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
