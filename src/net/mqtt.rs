@@ -574,6 +574,12 @@ async fn session(
     let mut pending_subacks: HashMap<u16, String> = HashMap::new();
     // 本次连接内已告警过的失败主题（重连后重新告警：重连往往伴随 broker 配置变更）
     let mut rejected_subs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 被拒订阅自动重试：broker 的全局监听开关/白名单保存后不用重启 topicgate，
+    // 按指数退避重发 SUBSCRIBE（2s → 4s → … → 30s 封顶），接受后清除。
+    const SUB_RETRY_BASE: Duration = Duration::from_secs(2);
+    const SUB_RETRY_MAX: Duration = Duration::from_secs(30);
+    let mut retry_delay = SUB_RETRY_BASE;
+    let mut retry_at: Option<tokio::time::Instant> = None;
 
     // 连接（或重连）成功：全量恢复订阅（服务端 Clean Session 不保留订阅关系）
     for (topic, qos) in subs.iter() {
@@ -624,6 +630,10 @@ async fn session(
                     subs.retain(|(t, _)| t != &topic);
                     pending_subacks.retain(|_, t| t != &topic);
                     rejected_subs.remove(&topic);
+                    if rejected_subs.is_empty() {
+                        retry_at = None;
+                        retry_delay = SUB_RETRY_BASE;
+                    }
                     if subs.len() != before {
                         let id = next_packet_id();
                         if wr
@@ -669,7 +679,15 @@ async fn session(
                                             opts.port
                                         );
                                     }
+                                    if retry_at.is_none() {
+                                        retry_at = Some(tokio::time::Instant::now() + retry_delay);
+                                    }
                                 } else if let Some(code) = codes.first() {
+                                    rejected_subs.remove(&topic);
+                                    if rejected_subs.is_empty() {
+                                        retry_at = None;
+                                        retry_delay = SUB_RETRY_BASE;
+                                    }
                                     log::debug!("MQTT 订阅已确认（{topic}）：返回码 {code:#04x}");
                                 }
                             }
@@ -722,6 +740,43 @@ async fn session(
                 },
                 Err(_) => break,
             },
+            _ = async {
+                match retry_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // 重发被 broker 拒绝的订阅（连接保持不中断）
+                let failed: Vec<String> = rejected_subs.iter().cloned().collect();
+                for topic in failed {
+                    let Some((_, qos)) = subs.iter().find(|(t, _)| t == &topic) else {
+                        rejected_subs.remove(&topic);
+                        continue;
+                    };
+                    let qos = *qos;
+                    let id = next_packet_id();
+                    pending_subacks.insert(id, topic.clone());
+                    log::info!(
+                        "MQTT 重试被拒订阅（{}:{}）：{topic}",
+                        opts.host,
+                        opts.port
+                    );
+                    if wr
+                        .write_all(&codec::encode_subscribe(id, &topic, qos, opts.version))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                if rejected_subs.is_empty() {
+                    retry_at = None;
+                    retry_delay = SUB_RETRY_BASE;
+                } else {
+                    retry_delay = (retry_delay * 2).min(SUB_RETRY_MAX);
+                    retry_at = Some(tokio::time::Instant::now() + retry_delay);
+                }
+            }
             _ = next_ping(&mut ping) => {
                 if wr.write_all(&codec::PINGREQ).await.is_err() {
                     break;
@@ -1596,6 +1651,59 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), broker)
             .await
             .expect("等 PUBACK 超时")
+            .unwrap();
+    }
+
+    /// 订阅被拒（SUBACK 0x80）后连接不中断，按退避重发 SUBSCRIBE；broker 放行后能收到消息。
+    /// 背景：topicgate 启动时全局监听未开/白名单未存，开启后以前必须重启 topicgate。
+    #[tokio::test]
+    async fn rejected_subscription_is_retried_and_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let broker = tokio::spawn(async move {
+            let mut sock = broker_accept(&listener).await;
+            // 1) 首次 SUBSCRIBE → 回 0x80 拒绝
+            let (first, data) = codec::read_packet(&mut sock).await.unwrap();
+            assert_eq!(first, 0x82, "应发送 SUBSCRIBE");
+            let id = u16::from_be_bytes([data[0], data[1]]);
+            sock.write_all(&[0x90, 0x03, (id >> 8) as u8, id as u8, 0x80])
+                .await
+                .unwrap();
+            // 2) 同一连接上等客户端自动重试 → 这次放行
+            let (first, data) = tokio::time::timeout(
+                Duration::from_secs(6),
+                codec::read_packet(&mut sock),
+            )
+            .await
+            .expect("客户端未在超时内自动重试被拒订阅")
+            .unwrap();
+            assert_eq!(first, 0x82, "重试应发送 SUBSCRIBE");
+            let id = u16::from_be_bytes([data[0], data[1]]);
+            sock.write_all(&[0x90, 0x03, (id >> 8) as u8, id as u8, 0x01])
+                .await
+                .unwrap();
+            // 3) 下发一条消息，确认订阅真正可用
+            sock.write_all(&codec::encode_publish("t", b"after-retry", 0, 1, MqttVersion::V311))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        });
+
+        let client = MqttClient::spawn(test_opts(port));
+        let mut rx = client.message_receiver();
+        assert!(wait_connected(&client, Duration::from_secs(5)).await);
+        client.subscribe("t", 0).unwrap();
+
+        let msg = tokio::time::timeout(Duration::from_secs(8), rx.recv())
+            .await
+            .expect("重试成功后仍未收到消息")
+            .unwrap();
+        assert_eq!(msg.topic, "t");
+        assert_eq!(msg.payload, b"after-retry");
+        tokio::time::timeout(Duration::from_secs(8), broker)
+            .await
+            .expect("等待 broker 流程超时")
             .unwrap();
     }
 
