@@ -672,8 +672,9 @@ async fn session(
                                     if rejected_subs.insert(topic.clone()) {
                                         log::warn!(
                                             "MQTT 订阅被拒绝（{}:{}）：{topic} ← SUBACK 返回码 {code:#04x}；\
-                                             该主题将收不到任何消息。常见原因：broker 订阅 ACL 拒绝\
-                                             （设备/APP 禁通配符、只允许订阅自己的主题）、共享订阅插件未启用、\
+                                             将按 2s→30s 退避自动重试（broker 放行后无需重启客户端即可恢复）。\
+                                             常见原因：broker 订阅 ACL 拒绝（设备/APP 禁通配符、\
+                                             全局监听未开启/白名单未包含）、共享订阅插件未启用、\
                                              主题前缀与账号身份不符",
                                             opts.host,
                                             opts.port
@@ -756,7 +757,7 @@ async fn session(
                     let qos = *qos;
                     let id = next_packet_id();
                     pending_subacks.insert(id, topic.clone());
-                    log::info!(
+                    log::debug!(
                         "MQTT 重试被拒订阅（{}:{}）：{topic}",
                         opts.host,
                         opts.port
