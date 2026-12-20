@@ -12,6 +12,8 @@
 //! - [`MqttClient::subscribe`] 仅记录订阅意图并发送 SUBSCRIBE；**订阅跨断线持久**
 //!   （重连成功后自动全量恢复）；收到的订阅消息经 [`MqttClient::message_receiver`]
 //!   广播给应用层（QoS1 自动回 `PUBACK`，QoS2 防御性回 `PUBREC`）；
+//! - [`MqttClient::unsubscribe`] 与 subscribe 对称：移除订阅意图并发送 UNSUBSCRIBE，
+//!   退订后重连也不会再恢复该主题（调用方因此可热重载「增删订阅主题」而不必重启）；
 //! - 连接状态变化通过 [`MqttClient::status`] / [`MqttClient::status_generation`] 暴露，
 //!   供调用方打日志（变化时 generation 自增）。
 
@@ -213,6 +215,8 @@ enum Cmd {
     },
     /// 订阅主题（记录订阅意图；连接后与重连后自动发送 SUBSCRIBE）
     Subscribe { topic: String, qos: u8 },
+    /// 退订主题（移除订阅意图；已连接时发送 UNSUBSCRIBE，重连后不再恢复）
+    Unsubscribe { topic: String },
 }
 
 /// MQTT 客户端句柄。
@@ -284,6 +288,23 @@ impl MqttClient {
         let cmd = Cmd::Subscribe {
             topic: topic.to_string(),
             qos,
+        };
+        if self.tx.send(cmd).is_err() {
+            return Err("MQTT 后台任务已退出".to_string());
+        }
+        Ok(())
+    }
+
+    /// 移除订阅（记录退订意图并请求退订；未订阅过的主题为无害空操作）。
+    ///
+    /// 与 [`Self::subscribe`] 对称：订阅集合跨重连保留，所以退订后**重连也不会再恢复**该主题；
+    /// 已连接时会立即发送 UNSUBSCRIBE，服务端 `UNSUBACK` 由后台任务处理，本方法立即返回。
+    pub fn unsubscribe(&self, topic: &str) -> Result<(), String> {
+        if topic.is_empty() {
+            return Err("主题不能为空".to_string());
+        }
+        let cmd = Cmd::Unsubscribe {
+            topic: topic.to_string(),
         };
         if self.tx.send(cmd).is_err() {
             return Err("MQTT 后台任务已退出".to_string());
@@ -380,6 +401,9 @@ async fn supervisor(
                         let _ = ack.send(Err("MQTT 未连接（等待重连）".to_string()));
                     }
                     Some(Cmd::Subscribe { topic, qos }) => record_subscription(&mut subs, &topic, qos),
+                    Some(Cmd::Unsubscribe { topic }) => {
+                        subs.retain(|(t, _)| t != &topic);
+                    }
                 },
             }
         }
@@ -499,6 +523,23 @@ async fn session(
                         }
                     }
                 }
+                Some(Cmd::Unsubscribe { topic }) => {
+                    // 退订：先改订阅集合（重连后不再恢复），已订阅过才发 UNSUBSCRIBE
+                    let before = subs.len();
+                    subs.retain(|(t, _)| t != &topic);
+                    pending_subacks.retain(|_, t| t != &topic);
+                    rejected_subs.remove(&topic);
+                    if subs.len() != before {
+                        let id = next_packet_id();
+                        if wr
+                            .write_all(&codec::encode_unsubscribe(id, &topic, opts.version))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
             },
             packet = codec::read_packet(&mut rd) => match packet {
                 Ok((first, data)) => match codec::packet_type(first) {
@@ -531,6 +572,9 @@ async fn session(
                                 }
                             }
                         }
+                    }
+                    codec::UNSUBACK => {
+                        log::debug!("MQTT 退订已确认（{}:{}）", opts.host, opts.port);
                     }
                     codec::PINGRESP => {}
                     codec::PUBLISH => {
@@ -631,6 +675,8 @@ pub(crate) mod codec {
     pub const PUBCOMP: u8 = 7;
     /// 报文类型（SUBACK）
     pub const SUBACK: u8 = 9;
+    /// 报文类型（UNSUBACK）
+    pub const UNSUBACK: u8 = 11;
     /// 报文类型（PINGRESP）
     pub const PINGRESP: u8 = 13;
     /// 报文类型（DISCONNECT）
@@ -788,6 +834,23 @@ pub(crate) mod codec {
 
         let mut out = Vec::with_capacity(body.len() + 6);
         out.push(0x82); // SUBSCRIBE（固定头标志位必须为 0b0010）
+        encode_remaining_length(&mut out, body.len());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// 编码 UNSUBSCRIBE（固定头 0xA2；正文 = 报文 id +（5.0 空属性）+ 主题过滤器；**无**订阅选项字节）。
+    pub fn encode_unsubscribe(packet_id: u16, topic: &str, version: MqttVersion) -> Vec<u8> {
+        let mut body = Vec::with_capacity(topic.len() + 8);
+        body.extend_from_slice(&packet_id.to_be_bytes());
+        if version.has_properties() {
+            // 5.0：退订属性长度 = 0（无属性）
+            body.push(0x00);
+        }
+        encode_string(&mut body, topic);
+
+        let mut out = Vec::with_capacity(body.len() + 6);
+        out.push(0xA2); // UNSUBSCRIBE（固定头标志位必须为 0b0010）
         encode_remaining_length(&mut out, body.len());
         out.extend_from_slice(&body);
         out
@@ -1182,6 +1245,76 @@ mod tests {
             .expect("等 PINGREQ 超时")
             .unwrap();
         assert!(pings >= 1, "至少应收到一次 PINGREQ，实际 {pings}");
+    }
+
+    #[test]
+    fn encode_unsubscribe_bytes() {
+        // UNSUBSCRIBE：固定头 0xA2 + id + 主题过滤器（**没有** QoS 订阅选项字节）
+        let packet = codec::encode_unsubscribe(7, "t", MqttVersion::V311);
+        assert_eq!(
+            packet,
+            [0xA2, 0x05, 0x00, 0x07, 0x00, 0x01, b't'].to_vec()
+        );
+        // 5.0：报文 id 后插空属性长度
+        let packet = codec::encode_unsubscribe(7, "t", MqttVersion::V500);
+        assert_eq!(
+            packet,
+            [0xA2, 0x06, 0x00, 0x07, 0x00, 0x00, 0x01, b't'].to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn unsubscribe_stops_resubscribe_after_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let broker = tokio::spawn(async move {
+            let mut sock = broker_accept(&listener).await;
+            // 1) SUBSCRIBE "t" → SUBACK
+            let (first, data) = codec::read_packet(&mut sock).await.unwrap();
+            assert_eq!(first, 0x82, "应发送 SUBSCRIBE");
+            let id = u16::from_be_bytes([data[0], data[1]]);
+            sock.write_all(&[0x90, 0x03, (id >> 8) as u8, id as u8, 0x01])
+                .await
+                .unwrap();
+
+            // 2) UNSUBSCRIBE "t" → UNSUBACK
+            let (first, data) = codec::read_packet(&mut sock).await.unwrap();
+            assert_eq!(first, 0xA2, "应发送 UNSUBSCRIBE");
+            let id = u16::from_be_bytes([data[0], data[1]]);
+            let tlen = u16::from_be_bytes([data[2], data[3]]) as usize;
+            assert_eq!(&data[4..4 + tlen], b"t", "UNSUBSCRIBE 主题过滤器");
+            sock.write_all(&[0xB0, 0x02, (id >> 8) as u8, id as u8])
+                .await
+                .unwrap();
+
+            // 3) 断开 → 重连后不应再把 "t" 订阅回来
+            drop(sock);
+            let mut sock2 = broker_accept(&listener).await;
+            match tokio::time::timeout(Duration::from_millis(600), codec::read_packet(&mut sock2))
+                .await
+            {
+                Err(_) => {} // 超时 = 客户端没再发 SUBSCRIBE，符合预期
+                Ok(Ok((first, _))) => {
+                    panic!("退订后重连不应再发订阅，却收到首字节 {first:#04x}")
+                }
+                Ok(Err(e)) => panic!("重连连接读失败：{e}"),
+            }
+        });
+
+        let client = MqttClient::spawn(test_opts(port));
+        assert!(
+            wait_connected(&client, Duration::from_secs(5)).await,
+            "首连失败：{}",
+            client.status()
+        );
+        client.subscribe("t", 1).unwrap();
+        client.unsubscribe("t").unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), broker)
+            .await
+            .expect("退订/重连流程超时")
+            .unwrap();
     }
 
     #[test]
