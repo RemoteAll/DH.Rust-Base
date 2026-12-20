@@ -15,7 +15,8 @@
 //! - [`MqttClient::unsubscribe`] 与 subscribe 对称：移除订阅意图并发送 UNSUBSCRIBE，
 //!   退订后重连也不会再恢复该主题（调用方因此可热重载「增删订阅主题」而不必重启）；
 //! - 连接状态变化通过 [`MqttClient::status`] / [`MqttClient::status_generation`] 暴露，
-//!   供调用方打日志（变化时 generation 自增）。
+//!   供调用方打日志（变化时 generation 自增）；也可用 [`MqttClient::status_receiver`] 拿 watch
+//!   订阅，**零轮询**地收到每次变化（连接/断开/连接失败）。
 
 use std::{
     collections::HashMap,
@@ -29,7 +30,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     net::TcpStream,
-    sync::{broadcast, mpsc, oneshot},
+    sync::{broadcast, mpsc, oneshot, watch},
 };
 
 /// MQTT 协议版本（与服务端 NewLife.MQTT 的三档对齐；默认 3.1.1）。
@@ -188,19 +189,31 @@ pub struct MqttMessage {
     pub retain: bool,
 }
 
-/// 共享状态（连接标志 / 状态文本 / 变化代数）。
+/// 连接状态快照（[`MqttClient::status_receiver`] 推送；每次状态变化一条）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MqttStatus {
+    /// 是否已连接（完成 MQTT 握手）
+    pub connected: bool,
+    /// 状态文本（与 [`MqttClient::status`] 一致）
+    pub text: String,
+}
+
+/// 共享状态（连接标志 / 状态文本 / 变化代数 / 变化通知）。
 struct Shared {
     connected: AtomicBool,
     generation: AtomicU64,
     status: Mutex<String>,
+    /// 状态变化通知（watch：只保留最新值，无接收方也不丢更新，`send_replace` 不易失败）
+    status_tx: watch::Sender<MqttStatus>,
 }
 
 impl Shared {
-    /// 更新状态并推进代数。
+    /// 更新状态并推进代数（同时通知 watch 订阅方）。
     fn set(&self, connected: bool, text: String) {
         self.connected.store(connected, Ordering::Release);
-        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = text;
+        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = text.clone();
         self.generation.fetch_add(1, Ordering::Release);
+        self.status_tx.send_replace(MqttStatus { connected, text });
     }
 }
 
@@ -234,10 +247,15 @@ impl MqttClient {
     /// 创建客户端并启动后台连接任务（立即返回，连接结果见 [`Self::is_connected`]）。
     pub fn spawn(opts: MqttOptions) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (status_tx, _status_rx) = watch::channel(MqttStatus {
+            connected: false,
+            text: "尚未连接".to_string(),
+        });
         let shared = Arc::new(Shared {
             connected: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             status: Mutex::new("尚未连接".to_string()),
+            status_tx,
         });
         let (messages, _) = broadcast::channel(256);
         tokio::spawn(supervisor(opts, rx, shared.clone(), messages.clone()));
@@ -265,6 +283,13 @@ impl MqttClient {
     /// 状态变化代数（连接成功/断开/重连均自增；调用方对比前后值即可只在变化时打日志）。
     pub fn status_generation(&self) -> u64 {
         self.shared.generation.load(Ordering::Acquire)
+    }
+
+    /// 连接状态变化订阅（watch；零轮询）。
+    ///
+    /// 每次连接成功 / 断开 / 连接失败都会推送一条事件；初始值为当前状态。
+    pub fn status_receiver(&self) -> watch::Receiver<MqttStatus> {
+        self.shared.status_tx.subscribe()
     }
 
     /// 订阅消息接收端（广播；可在连接前获取）。
@@ -1245,6 +1270,41 @@ mod tests {
             .expect("等 PINGREQ 超时")
             .unwrap();
         assert!(pings >= 1, "至少应收到一次 PINGREQ，实际 {pings}");
+    }
+
+    #[tokio::test]
+    async fn status_receiver_pushes_connection_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let broker = tokio::spawn(async move {
+            let _sock = broker_accept(&listener).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let client = MqttClient::spawn(test_opts(port));
+        let mut rx = client.status_receiver();
+        let connected = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if rx.borrow_and_update().connected {
+                    break true;
+                }
+                if rx.changed().await.is_err() {
+                    break false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(connected, "应通过 watch 收到连接成功事件");
+        assert!(
+            rx.borrow().text.contains("已连接"),
+            "状态文本：{}",
+            rx.borrow().text
+        );
+        tokio::time::timeout(Duration::from_secs(5), broker)
+            .await
+            .expect("等 broker 结束超时")
+            .unwrap();
     }
 
     #[test]
