@@ -51,6 +51,6 @@ pub use file_config::{
     coerce_json, file_stamp, save_if_changed, save_value, Config, ConfigOptions, FileStamp,
 };
 pub use file_watch::{FileChange, FileWatcher};
-pub use hot::{ConfigWatcher, DEFAULT_POLL_INTERVAL};
+pub use hot::{ConfigWatcher, DerivedConfig, SharedConfig, DEFAULT_POLL_INTERVAL};
 pub use setting::{ConfigError, Setting};
 pub use xml::{read_to_json as read_xml_to_json, replace_root_section, upsert_root_values};

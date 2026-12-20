@@ -230,7 +230,15 @@ enum Cmd {
     Subscribe { topic: String, qos: u8 },
     /// 退订主题（移除订阅意图；已连接时发送 UNSUBSCRIBE，重连后不再恢复）
     Unsubscribe { topic: String },
+    /// 重新读取动态连接参数（修订号变化则断开重连）
+    ReloadOptions,
 }
+
+/// 动态连接参数来源：返回 `(连接选项, 修订号)`。
+///
+/// 后台任务每次建连前、以及收到 [`MqttClient::reload_options`] 时调用；
+/// 修订号变化即视为连接参数已变，会断开旧连接并用新参数重连；未变则保持当前连接。
+pub type OptionsProvider = Arc<dyn Fn() -> (MqttOptions, u64) + Send + Sync>;
 
 /// MQTT 客户端句柄。
 ///
@@ -246,6 +254,15 @@ pub struct MqttClient {
 impl MqttClient {
     /// 创建客户端并启动后台连接任务（立即返回，连接结果见 [`Self::is_connected`]）。
     pub fn spawn(opts: MqttOptions) -> Self {
+        let initial = opts.clone();
+        Self::spawn_with_options_provider(Arc::new(move || (initial.clone(), 0)))
+    }
+
+    /// 创建客户端：连接参数由 `provider` 动态提供（热重载场景）。
+    ///
+    /// 后台任务每次建连前与 `reload_options()` 时都会读取最新参数；
+    /// 修订号变化时自动断开旧连接、用新参数立即重连（订阅集合保留）。
+    pub fn spawn_with_options_provider(provider: OptionsProvider) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (status_tx, _status_rx) = watch::channel(MqttStatus {
             connected: false,
@@ -258,12 +275,26 @@ impl MqttClient {
             status_tx,
         });
         let (messages, _) = broadcast::channel(256);
-        tokio::spawn(supervisor(opts, rx, shared.clone(), messages.clone()));
+        tokio::spawn(supervisor(
+            provider,
+            rx,
+            shared.clone(),
+            messages.clone(),
+        ));
         Self {
             tx,
             shared,
             messages,
         }
+    }
+
+    /// 让后台任务重新读取动态连接参数（仅 `spawn_with_options_provider` 有意义）。
+    ///
+    /// 修订号变化：立即断开旧连接并用新参数重连；未变：保持当前连接。
+    pub fn reload_options(&self) -> Result<(), String> {
+        self.tx
+            .send(Cmd::ReloadOptions)
+            .map_err(|_| "MQTT 后台任务已退出".to_string())
     }
 
     /// 当前是否已连接（已完成 MQTT 握手）。
@@ -381,18 +412,19 @@ impl MqttClient {
 
 /// 连接管理器：循环“建连 → 会话 → 断线等待重连”；订阅集合跨重连保留。
 async fn supervisor(
-    opts: MqttOptions,
+    provider: OptionsProvider,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     shared: Arc<Shared>,
     messages: broadcast::Sender<MqttMessage>,
 ) {
     // 订阅集合（去重）；服务端为 Clean Session，每次连接后全量重发恢复
     let mut subs: Vec<(String, u8)> = Vec::new();
+    let (mut active_opts, mut active_rev) = provider();
 
     loop {
         // 每次建连前可重算凭据（重连 = 重新登录；心跳/网关客户端签名带时间戳）
-        let mut attempt = opts.clone();
-        if let Some(factory) = &opts.credentials {
+        let mut attempt = active_opts.clone();
+        if let Some(factory) = &active_opts.credentials {
             let fresh = factory();
             if !fresh.client_id.is_empty() {
                 attempt.client_id = fresh.client_id;
@@ -400,22 +432,49 @@ async fn supervisor(
             attempt.username = fresh.username;
             attempt.password = fresh.password;
         }
+        let mut reload = false;
         match connect_and_handshake(&attempt).await {
             Ok(stream) => {
-                shared.set(true, format!("{}:{} 已连接", opts.host, opts.port));
-                session(stream, &mut rx, &opts, &mut subs, &messages).await;
-                shared.set(false, format!("{}:{} 连接已断开", opts.host, opts.port));
+                shared.set(
+                    true,
+                    format!("{}:{} 已连接", active_opts.host, active_opts.port),
+                );
+                reload = session(
+                    stream,
+                    &mut rx,
+                    &active_opts,
+                    &mut subs,
+                    &messages,
+                    &provider,
+                    active_rev,
+                )
+                .await;
+                shared.set(
+                    false,
+                    format!("{}:{} 连接已断开", active_opts.host, active_opts.port),
+                );
             }
             Err(e) => {
                 shared.set(
                     false,
-                    format!("{}:{} 连接失败（{e}）", opts.host, opts.port),
+                    format!(
+                        "{}:{} 连接失败（{e}）",
+                        active_opts.host, active_opts.port
+                    ),
                 );
             }
         }
 
+        if reload {
+            // 配置热重载：读取新参数并立即重连（不等重连间隔）
+            let (next_opts, next_rev) = provider();
+            active_opts = next_opts;
+            active_rev = next_rev;
+            continue;
+        }
+
         // 重连等待：期间到达的发布直接回错误（未连接语义）、订阅仅记录，通道关闭则退出
-        let wait = opts.reconnect.max(Duration::from_millis(50));
+        let wait = active_opts.reconnect.max(Duration::from_millis(50));
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             tokio::select! {
@@ -428,6 +487,14 @@ async fn supervisor(
                     Some(Cmd::Subscribe { topic, qos }) => record_subscription(&mut subs, &topic, qos),
                     Some(Cmd::Unsubscribe { topic }) => {
                         subs.retain(|(t, _)| t != &topic);
+                    }
+                    Some(Cmd::ReloadOptions) => {
+                        let (next_opts, next_rev) = provider();
+                        if next_rev != active_rev {
+                            active_opts = next_opts;
+                            active_rev = next_rev;
+                            break; // 立即用新参数重连
+                        }
                     }
                 },
             }
@@ -485,7 +552,10 @@ async fn session(
     opts: &MqttOptions,
     subs: &mut Vec<(String, u8)>,
     messages: &broadcast::Sender<MqttMessage>,
-) {
+    provider: &OptionsProvider,
+    active_rev: u64,
+) -> bool {
+    let mut reload = false;
     let (mut rd, mut wr) = tokio::io::split(stream);
 
     // 保活：每 keepalive 周期发送一次 PINGREQ（首 tick 跳过）
@@ -514,7 +584,7 @@ async fn session(
             .await
             .is_err()
         {
-            return;
+            return reload;
         }
     }
 
@@ -563,6 +633,13 @@ async fn session(
                         {
                             break;
                         }
+                    }
+                }
+                Some(Cmd::ReloadOptions) => {
+                    let (_, next_rev) = provider();
+                    if next_rev != active_rev {
+                        reload = true;
+                        break;
                     }
                 }
             },
@@ -657,6 +734,7 @@ async fn session(
     for (_, ack) in pending.drain() {
         let _ = ack.send(Err("连接已断开".to_string()));
     }
+    reload
 }
 
 /// 保活等待（未启用时永不就绪）。

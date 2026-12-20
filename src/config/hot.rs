@@ -268,10 +268,109 @@ fn report_error<T>(hooks: &Arc<RwLock<Hooks<T>>>, message: &str) {
     }
 }
 
+/// 内存配置来源（`Arc<ConfigWatcher<T>>` 的别名）：组件持有它，需要时 `current()` 读最新快照。
+pub type SharedConfig<T> = Arc<ConfigWatcher<T>>;
+
+/// 从配置快照派生不可变运行时值的通用缓存（路由表 / 出口表 / 连接池等）。
+///
+/// 解决的问题：配置热重载后「内存快照已经是新值」，消费者不该再逐字段比较并手工替换；
+/// 直接用 [`ConfigWatcher::current`] 返回的 `Arc<T>` 指针作为版本键——
+/// 快照未变时一次引用比较即返回缓存值（零重建、零字段比较），快照变化后才调用 `build` 重建一次。
+///
+/// 重建失败：保留旧值并把该失败快照也记下（同一快照不重复调用 `build`、不刷日志；
+/// 需要日志的可在 `build` 闭包内记录，闭包每个快照只会被执行一次）；下一次快照变化再重试。
+///
+/// 注意：`build` 在写锁内执行，闭包内不要再调用同一个 [`DerivedConfig::get`]。
+pub struct DerivedConfig<T: Send + Sync + 'static, D: Send + Sync + 'static> {
+    watcher: Arc<ConfigWatcher<T>>,
+    build: Box<dyn Fn(&T) -> Result<D, String> + Send + Sync>,
+    state: RwLock<DeriveState<T, D>>,
+}
+
+struct DeriveState<T, D> {
+    source: Arc<T>,
+    value: Arc<D>,
+    failed_source: Option<Arc<T>>,
+}
+
+impl<T: Send + Sync + 'static, D: Send + Sync + 'static> DerivedConfig<T, D> {
+    /// 创建派生缓存：立即用当前内存快照构建首次值（失败返回原因）。
+    ///
+    /// <param name="watcher">配置监视器（内存快照来源）</param>
+    /// <param name="build">由配置构建派生值；每个快照最多调用一次</param>
+    /// <returns>派生缓存，或首次构建失败原因</returns>
+    pub fn new<F>(watcher: Arc<ConfigWatcher<T>>, build: F) -> Result<Self, String>
+    where
+        F: Fn(&T) -> Result<D, String> + Send + Sync + 'static,
+    {
+        let source = watcher.current();
+        let value = build(&source)?;
+        Ok(Self {
+            watcher,
+            build: Box::new(build),
+            state: RwLock::new(DeriveState {
+                source,
+                value: Arc::new(value),
+                failed_source: None,
+            }),
+        })
+    }
+
+    /// 取当前配置快照对应的派生值。
+    ///
+    /// 快照未变：只做一次引用比较并复用缓存；快照变化：按需重建（失败保留旧值）。
+    /// <returns>派生值（只读共享）</returns>
+    pub fn get(&self) -> Arc<D> {
+        let snapshot = self.watcher.current();
+        {
+            let guard = self.state.read().unwrap_or_else(|p| p.into_inner());
+            if Arc::ptr_eq(&guard.source, &snapshot)
+                || guard
+                    .failed_source
+                    .as_ref()
+                    .map_or(false, |failed| Arc::ptr_eq(failed, &snapshot))
+            {
+                return guard.value.clone();
+            }
+        }
+        let mut guard = self.state.write().unwrap_or_else(|p| p.into_inner());
+        if Arc::ptr_eq(&guard.source, &snapshot)
+            || guard
+                .failed_source
+                .as_ref()
+                .map_or(false, |failed| Arc::ptr_eq(failed, &snapshot))
+        {
+            return guard.value.clone();
+        }
+        match (self.build)(&snapshot) {
+            Ok(value) => {
+                guard.source = snapshot;
+                guard.value = Arc::new(value);
+                guard.failed_source = None;
+                guard.value.clone()
+            }
+            Err(_) => {
+                guard.failed_source = Some(snapshot);
+                guard.value.clone()
+            }
+        }
+    }
+
+    /// 当前派生值对应的配置快照。
+    pub fn source(&self) -> Arc<T> {
+        self.state
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .source
+            .clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     fn temp_dir(tag: &str) -> PathBuf {
@@ -419,6 +518,60 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(watcher.current().name, "a", "停止后不应再跟进文件变更");
         watcher.stop(); // 幂等
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// DerivedConfig：快照未变不重建；快照变了重建一次；构建失败保留旧值且同快照不重复尝试。
+    #[test]
+    fn derived_rebuilds_only_on_new_snapshot_and_keeps_old_on_error() {
+        let dir = temp_dir("derived");
+        let file = dir.join("demo.conf");
+        fs::write(&file, "name=a\nperiod=1\n").unwrap();
+
+        let watcher = Arc::new(ConfigWatcher::start_with(
+            &file,
+            parse_demo(&fs::read_to_string(&file).unwrap()).unwrap(),
+            parse_demo,
+            TEST_POLL,
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let derived = DerivedConfig::new(watcher.clone(), move |cfg: &Demo| {
+            c.fetch_add(1, Ordering::SeqCst);
+            if cfg.name == "bad" {
+                Err("坏配置".to_string())
+            } else {
+                Ok(format!("{}:{}", cfg.name, cfg.period))
+            }
+        })
+        .unwrap();
+
+        assert_eq!(*derived.get(), "a:1");
+        assert_eq!(*derived.get(), "a:1", "同一快照必须复用缓存");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "同一快照只应构建一次");
+
+        watcher.publish(Demo {
+            name: "b".to_string(),
+            period: 2,
+        });
+        assert_eq!(*derived.get(), "b:2", "快照变化应按新配置重建");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        watcher.publish(Demo {
+            name: "bad".to_string(),
+            period: 3,
+        });
+        assert_eq!(*derived.get(), "b:2", "构建失败必须保留旧值");
+        assert_eq!(*derived.get(), "b:2");
+        assert_eq!(calls.load(Ordering::SeqCst), 3, "同一失败快照不重复构建");
+
+        watcher.publish(Demo {
+            name: "c".to_string(),
+            period: 4,
+        });
+        assert_eq!(*derived.get(), "c:4", "新快照应再次尝试构建");
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
 
         let _ = fs::remove_dir_all(&dir);
     }
