@@ -145,6 +145,23 @@ pub fn done_frame() -> Vec<u8> {
     out
 }
 
+/// 追加 `id: {id}\nevent: {event}\ndata: {json}\n\n`（带序号的 JSON 事件帧）。
+///
+/// 序号供客户端去重 / 断线诊断（SSE 原生 `id:` 字段）；`id` 必须是非负整数（不含换行）。
+pub fn push_event_json_id(out: &mut Vec<u8>, id: u64, event: &str, data: &Value) {
+    out.extend_from_slice(format!("id: {id}\n").as_bytes());
+    push_event_json(out, event, data);
+}
+
+/// 构造 SSE 注释帧 `: {text}\n\n`（保活心跳；客户端事件解析器会忽略）。
+pub fn comment_frame(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 8);
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\n\n");
+    out
+}
+
 /// 追加 `data: {data}\n\n` 到已有缓冲（流式写时复用同一个 `Vec`，避免每帧一次分配）。
 pub fn push_frame(out: &mut Vec<u8>, data: &str) {
     out.extend_from_slice(b"data: ");
@@ -276,5 +293,16 @@ mod tests {
         assert_eq!(buffer.pending_len(), 10);
         buffer.clear();
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn id_frames_and_comment_heartbeat() {
+        let mut out = Vec::new();
+        push_event_json_id(&mut out, 3, "delta", &serde_json::json!({"content":"x"}));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "id: 3\nevent: delta\ndata: {\"content\":\"x\"}\n\n"
+        );
+        assert_eq!(comment_frame("ping"), b": ping\n\n".to_vec());
     }
 }

@@ -122,6 +122,63 @@ pub struct HttpResponse {
     pub body: Bytes,
     /// 文件响应体（非空时忽略 `body`，由服务端**流式**发送，不整读进内存）
     pub file: Option<FileBody>,
+    /// 流式响应体（非空时忽略 `body`，由服务端**逐块**发送；SSE / 长连接推送用）
+    pub stream: Option<StreamBody>,
+}
+
+/// 流式响应体：`tokio::sync::mpsc` 产出的每个 `Bytes` 立即作为一个 HTTP 分块发出。
+///
+/// `Clone` 仅共享同一个接收端（不会复制数据流），供既有 `HttpResponse: Clone` 保持兼容；
+/// 正常使用中服务端只会有一个消费者轮询。
+#[derive(Debug, Clone)]
+pub struct StreamBody {
+    rx: Arc<Mutex<StreamReceiver>>,
+}
+
+/// 流式响应分块发送端（`HttpResponse::stream` 配套）。
+pub type StreamSender = tokio::sync::mpsc::Sender<Result<Vec<u8>, std::io::Error>>;
+/// 流式响应分块接收端。
+pub type StreamReceiver = tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>;
+
+/// 创建流式响应分块通道（推荐容量 32；发送端积压会反压上游读取）。
+pub fn stream_channel(capacity: usize) -> (StreamSender, StreamReceiver) {
+    tokio::sync::mpsc::channel(capacity.max(1))
+}
+
+impl StreamBody {
+    /// 由分块接收端构造。
+    pub fn new(rx: StreamReceiver) -> Self {
+        Self {
+            rx: Arc::new(Mutex::new(rx)),
+        }
+    }
+}
+
+impl hyper::body::Body for StreamBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+        let mut rx = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match rx.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(Some(Ok(chunk))) => {
+                    if chunk.is_empty() {
+                        // 空块不代表结束，继续等下一块（避免被当成 EOF 截断响应）
+                        continue;
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(Bytes::from(chunk)))));
+                }
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+            }
+        }
+    }
 }
 
 /// 文件响应体：发送时异步打开并分块读（不占用与文件同尺寸的内存）。
@@ -144,6 +201,7 @@ impl HttpResponse {
             )],
             body: Bytes::from(text.into().into_bytes()),
             file: None,
+            stream: None,
         }
     }
 
@@ -157,6 +215,7 @@ impl HttpResponse {
             )],
             body: Bytes::from(json.into().into_bytes()),
             file: None,
+            stream: None,
         }
     }
 
@@ -167,6 +226,7 @@ impl HttpResponse {
             headers: vec![("Content-Type".to_string(), content_type.to_string())],
             body: data.into(),
             file: None,
+            stream: None,
         }
     }
 
@@ -185,6 +245,20 @@ impl HttpResponse {
                 path: path.into(),
                 len,
             }),
+            stream: None,
+        }
+    }
+
+    /// 流式响应（SSE / 分块推送）：`chunks` 里每个字节块立即作为一个 HTTP 分块发出。
+    ///
+    /// 不设置 `Content-Length`（由 hyper 按 chunked 发送）；不参与 gzip（由服务端收尾函数跳过）。
+    pub fn stream(status: u16, content_type: &str, chunks: StreamReceiver) -> Self {
+        Self {
+            status,
+            headers: vec![("Content-Type".to_string(), content_type.to_string())],
+            body: Bytes::new(),
+            file: None,
+            stream: Some(StreamBody::new(chunks)),
         }
     }
 
@@ -195,6 +269,7 @@ impl HttpResponse {
             headers: Vec::new(),
             body: Bytes::new(),
             file: None,
+            stream: None,
         }
     }
 
@@ -233,9 +308,12 @@ impl HttpResponse {
         }
         let body: RespBody = match self.file {
             Some(file) => FileStreamBody::new(file).boxed(),
-            None => Full::new(self.body)
-                .map_err(|never: Infallible| -> std::io::Error { match never {} })
-                .boxed(),
+            None => match self.stream {
+                Some(stream) => stream.boxed(),
+                None => Full::new(self.body)
+                    .map_err(|never: Infallible| -> std::io::Error { match never {} })
+                    .boxed(),
+            },
         };
         builder
             .body(body)
@@ -1175,8 +1253,8 @@ fn finalize_http_response(
     accept_gzip: bool,
     options: &HttpServerOptions,
 ) -> HttpResponse {
-    // 文件响应走流式发送，不参与压缩（压缩需要整读，会把内存省下的又吐回去）
-    if resp.file.is_some() {
+    // 文件响应 / 流式响应不参与压缩（压缩需要整读，流式压缩又会破坏分块刷新时机）
+    if resp.file.is_some() || resp.stream.is_some() {
         return resp;
     }
     if !options.gzip {
@@ -1650,5 +1728,24 @@ mod envelope_tests {
         ] {
             assert!(!is_loopback_peer(bad), "{bad} 不应判为回环");
         }
+    }
+
+    /// 流式响应：按块吐出（空块跳过，不误判 EOF），发送端关闭即结束。
+    #[tokio::test]
+    async fn stream_response_emits_chunks_and_skips_empty() {
+        let (tx, rx) = stream_channel(4);
+        let resp = HttpResponse::stream(200, "text/event-stream", rx);
+        tx.send(Ok(b"data: a\n\n".to_vec())).await.unwrap();
+        tx.send(Ok(Vec::new())).await.unwrap();
+        tx.send(Ok(b"data: b\n\n".to_vec())).await.unwrap();
+        drop(tx);
+
+        let body = resp.stream.expect("应有流式响应体");
+        tokio::pin!(body);
+        let frame = body.frame().await.expect("第 1 块").expect("帧正常");
+        assert_eq!(frame.into_data().unwrap().as_ref(), b"data: a\n\n");
+        let frame = body.frame().await.expect("第 2 块").expect("帧正常");
+        assert_eq!(frame.into_data().unwrap().as_ref(), b"data: b\n\n");
+        assert!(body.frame().await.is_none(), "发送端 drop 后应结束");
     }
 }

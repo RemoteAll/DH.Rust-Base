@@ -257,6 +257,131 @@ pub fn validate_method(method: &str) -> Result<(), HttpClientError> {
     parse_method(method).map(|_| ())
 }
 
+/// 流式响应：收到响应头即返回，响应体由调用方逐块拉取（SSE / 长响应）。
+///
+/// 注意：必须持续读取或用完即丢弃，且连接池为单连接——未读完就丢弃会关闭底层连接。
+pub struct StreamResponse {
+    /// HTTP 状态码。
+    pub status: u16,
+    /// 响应头（原样保留，名称按服务端发出的大小写）。
+    pub headers: Vec<(String, String)>,
+    body: hyper::body::Incoming,
+    _sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+}
+
+impl StreamResponse {
+    /// 按名称查响应头（忽略大小写）。
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// 是否 2xx。
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// 读取下一块响应体数据（`stall` = 等待下一块的最长空闲时间；`None` 不设超时）。
+    ///
+    /// 返回 `Ok(None)` 表示响应体正常结束；trailer / 空数据帧会被跳过。
+    pub async fn next_chunk(
+        &mut self,
+        stall: Option<Duration>,
+    ) -> Result<Option<Vec<u8>>, HttpClientError> {
+        loop {
+            let next = match stall {
+                Some(d) => match tokio::time::timeout(d, self.body.frame()).await {
+                    Err(_) => {
+                        return Err(HttpClientError::new(format!(
+                            "流式读取停滞超过 {}s",
+                            d.as_secs()
+                        )));
+                    }
+                    Ok(v) => v,
+                },
+                None => self.body.frame().await,
+            };
+            match next {
+                None => return Ok(None),
+                Some(Err(e)) => {
+                    return Err(HttpClientError::new(format!("读取响应体失败: {e}")));
+                }
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        if !data.is_empty() {
+                            return Ok(Some(data.to_vec()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 读取剩余响应体并转文本（用于错误响应/小响应；最多保留 `max_bytes` 字节）。
+    pub async fn collect_text(&mut self, max_bytes: usize, stall: Option<Duration>) -> String {
+        let mut out: Vec<u8> = Vec::new();
+        while out.len() < max_bytes {
+            match self.next_chunk(stall).await {
+                Ok(Some(chunk)) => {
+                    let left = max_bytes - out.len();
+                    out.extend_from_slice(&chunk[..chunk.len().min(left)]);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        String::from_utf8_lossy(&out).to_string()
+    }
+}
+
+/// 流式请求：收到响应头即返回 [`StreamResponse`]，响应体由调用方逐块拉取。
+///
+/// `head_timeout` 只用于连接与等待响应头；读体超时由 [`StreamResponse::next_chunk`] 的 `stall` 控制。
+pub async fn request_stream(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    content_type: Option<&str>,
+    body: Vec<u8>,
+    head_timeout: Duration,
+) -> Result<StreamResponse, HttpClientError> {
+    let target = parse_url(url)?;
+    let method = parse_method(method)?;
+    let options = HttpClientOptions {
+        timeout: head_timeout,
+        ..Default::default()
+    };
+    let (sender, response) = tokio::time::timeout(
+        head_timeout,
+        send_request(method, &target, headers, content_type, body, &options),
+    )
+    .await
+    .map_err(|_| {
+        HttpClientError::new(format!(
+            "等待响应头超时（{}s）",
+            head_timeout.as_secs()
+        ))
+    })??;
+    let status = response.status().as_u16();
+    let resp_headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .map(|(k, v)| {
+            (
+                k.as_str().to_string(),
+                String::from_utf8_lossy(v.as_bytes()).to_string(),
+            )
+        })
+        .collect();
+    Ok(StreamResponse {
+        status,
+        headers: resp_headers,
+        body: response.into_body(),
+        _sender: sender,
+    })
+}
+
 /// GET 请求（同步版；内部创建临时 tokio 运行时）。
 ///
 /// 供阻塞上下文低频调用（健康检查、菜单本地控制接口等）；异步上下文请直接用 [`get`]。
