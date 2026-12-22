@@ -892,4 +892,48 @@ mod tests {
         assert_eq!(&buf, b"pong");
         assert_eq!(server_task.await.unwrap(), "ping");
     }
+
+    /// 同端口明文 HTTP 与 HTTPS 并存：`bind_tls_dual` 按首字节自动分流，两种协议都返回 200。
+    #[tokio::test]
+    async fn bind_tls_dual_serves_plain_http_and_https_on_same_port() {
+        use crate::net::http::{handler, HttpOutcome, HttpRequest, HttpResponse, HttpServer};
+        use crate::net::http_client::{get, HttpClientOptions};
+
+        let dir = std::env::temp_dir().join(format!("tls-dual-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("c.pem");
+        let key_path = dir.join("c.key");
+        ensure_self_signed_cert(&cert_path, &key_path, &[]).unwrap();
+        let (cert, key) = load_pem(&cert_path, &key_path).unwrap();
+
+        let server = HttpServer::bind_tls_dual("127.0.0.1:0", &cert, &key)
+            .await
+            .expect("bind_tls_dual 应成功");
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(server.serve(handler(|req: HttpRequest| async move {
+            HttpOutcome::Response(HttpResponse::text(200, format!("ok:{}", req.path)))
+        })));
+
+        let plain = get(&format!("http://127.0.0.1:{port}/ping"), &[], &HttpClientOptions::default())
+            .await
+            .expect("明文 HTTP 应能访问");
+        assert_eq!(plain.status, 200);
+        assert_eq!(plain.body_text(), "ok:/ping");
+
+        let secure = get(
+            &format!("https://127.0.0.1:{port}/ping"),
+            &[],
+            &HttpClientOptions {
+                insecure_tls: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("HTTPS 应能访问");
+        assert_eq!(secure.status, 200);
+        assert_eq!(secure.body_text(), "ok:/ping");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

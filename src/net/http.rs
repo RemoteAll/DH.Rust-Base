@@ -611,6 +611,9 @@ fn clone_tls(_tls: &Option<ServerTlsAcceptor>) -> Option<ServerTlsAcceptor> {
 pub struct HttpServer {
     listener: TcpListener,
     tls: Option<ServerTlsAcceptor>,
+    /// 同端口同时接受明文 HTTP（由 `bind_tls_dual` / `bind_tls_dual_with_stats` 设置）；
+    /// 默认 false（`bind_tls` 行为不变）。
+    dual_plain: bool,
 }
 
 /// 连接统计（**跨平台精确计数**；与 [`HttpServerOptions`] 解耦，不改其字段）。
@@ -689,6 +692,7 @@ impl HttpServer {
         Ok(HttpServer {
             listener,
             tls: None,
+            dual_plain: false,
         })
     }
 
@@ -705,6 +709,27 @@ impl HttpServer {
         Ok(HttpServer {
             listener,
             tls: Some(acceptor),
+            dual_plain: false,
+        })
+    }
+
+    /// 绑定 HTTPS 监听地址，并在**同一端口同时接受明文 HTTP**（按首字节自动区分：`0x16` = TLS，其余按明文 HTTP 交给同一处理器）。
+    ///
+    /// 与 `bind_tls` + `https_redirect_port` 的「明文 301 到 HTTPS」不同：本入口让 `http://` 与 `https://`
+    /// 都真正可用。适用于对象存储（内网客户端继续用 `http://ip:端口`，浏览器/公网走 `https://`）。
+    #[cfg(feature = "net-tls")]
+    pub async fn bind_tls_dual(
+        addr: impl tokio::net::ToSocketAddrs,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+    ) -> std::io::Result<HttpServer> {
+        let config = super::tls::server_config(cert_pem, key_pem)?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind(addr).await?;
+        Ok(HttpServer {
+            listener,
+            tls: Some(acceptor),
+            dual_plain: true,
         })
     }
 
@@ -775,6 +800,7 @@ impl HttpServer {
     where
         F: std::future::Future<Output = ()> + Send,
     {
+        let dual_plain = self.dual_plain;
         // 分片线程池（可选）：每片一个 current_thread 运行时承载多连接
         let shards = if options.conn_shards > 0 && !options.thread_per_connection {
             Some(ShardPool::start(
@@ -782,6 +808,7 @@ impl HttpServer {
                 handler.clone(),
                 options.clone(),
                 clone_tls(&self.tls),
+                dual_plain,
             ))
         } else {
             None
@@ -845,7 +872,7 @@ impl HttpServer {
                             Ok(t) => t,
                             Err(_) => return,
                         };
-                        run_connection(tcp, tls, handler, options, guard).await;
+                        run_connection(tcp, tls, handler, options, guard, dual_plain).await;
                     });
                 });
             } else if let Some(shards) = &shards {
@@ -856,7 +883,7 @@ impl HttpServer {
                     rr = rr.wrapping_add(1);
                 }
             } else {
-                tokio::spawn(run_connection(tcp, tls, handler, options, guard));
+                tokio::spawn(run_connection(tcp, tls, handler, options, guard, dual_plain));
             }
         }
         Ok(())
@@ -895,6 +922,7 @@ impl ShardPool {
         handler: HttpHandler,
         options: HttpServerOptions,
         tls: Option<ServerTlsAcceptor>,
+        dual_plain: bool,
     ) -> ShardPool {
         let mut senders = Vec::with_capacity(n);
         for i in 0..n {
@@ -924,7 +952,7 @@ impl ShardPool {
                                 let tls = clone_tls(&tls);
                                 tokio::spawn(async move {
                                     if let Ok(tcp) = TcpStream::from_std(std_tcp) {
-                                        run_connection(tcp, tls, handler, options, guard).await;
+                                        run_connection(tcp, tls, handler, options, guard, dual_plain).await;
                                     }
                                 });
                             }
@@ -953,18 +981,28 @@ async fn run_connection(
     handler: HttpHandler,
     options: HttpServerOptions,
     _guard: ConnGuard,
+    dual_plain: bool,
 ) {
+    let _ = dual_plain;
     // 客户端地址在 TLS 包装前取出（握手后从泛型流上无法再取）
     let remote = tcp.peer_addr().ok().map(|e| e.to_string());
     #[cfg(feature = "net-tls")]
     if let Some(acceptor) = tls {
         // 同端口升级（宝塔式）：先 peek 首字节——TLS ClientHello 恒为 0x16；
-        // 否则视为明文 HTTP 请求，直接 301 到 https（旧书签不会“协议错误/连不上”）。
-        if let Some(https_port) = options.https_redirect_port {
+        // 否则视为明文 HTTP 请求：dual_plain 时直接交给业务处理器（HTTP/HTTPS 并存），
+        // 有 https_redirect_port 时 301 到 https（旧书签不会“协议错误/连不上”）。
+        if dual_plain || options.https_redirect_port.is_some() {
             let mut first = [0u8; 1];
             // peek 不消费数据；读不到（对端已关）就别折腾了。
             if let Ok(n) = tcp.peek(&mut first).await {
                 if n > 0 && first[0] != 0x16 {
+                    if dual_plain {
+                        serve_connection(tcp, remote, handler, options).await;
+                        return;
+                    }
+                    let Some(https_port) = options.https_redirect_port else {
+                        return;
+                    };
                     // 回环 + 配置了豁免前缀 → 走真实处理器，只有未命中前缀的才 301
                     //（本机进程间小接口用明文，省掉自签证书的 CA 导入）
                     let allow = &options.plain_allow_loopback_prefixes;

@@ -44,7 +44,7 @@ impl Listener {
         handler: HttpHandler,
         options: HttpServerOptions,
     ) -> Result<Self, String> {
-        Self::bind_inner(addr, thread_name, None, handler, options, None)
+        Self::bind_inner(addr, thread_name, None, handler, options, None, false)
     }
 
     /// 绑定并启动（仅 HTTP），并把**连接数统计**写入 `stats`（跨平台精确计数）。
@@ -58,7 +58,7 @@ impl Listener {
         options: HttpServerOptions,
         stats: ConnStats,
     ) -> Result<Self, String> {
-        Self::bind_inner(addr, thread_name, None, handler, options, Some(stats))
+        Self::bind_inner(addr, thread_name, None, handler, options, Some(stats), false)
     }
 
     /// 绑定并启动（HTTPS；`cert_pem`/`key_pem` 为 PEM 字节）。
@@ -78,6 +78,28 @@ impl Listener {
             handler,
             options,
             None,
+            false,
+        )
+    }
+
+    /// 绑定并启动（HTTPS + **同端口明文 HTTP**）：按首字节自动区分，`http://` 与 `https://` 都走同一处理器。
+    #[cfg(feature = "net-tls")]
+    pub fn bind_tls_dual(
+        addr: &str,
+        thread_name: &str,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        handler: HttpHandler,
+        options: HttpServerOptions,
+    ) -> Result<Self, String> {
+        Self::bind_inner(
+            addr,
+            thread_name,
+            Some((cert_pem.to_vec(), key_pem.to_vec())),
+            handler,
+            options,
+            None,
+            true,
         )
     }
 
@@ -99,6 +121,29 @@ impl Listener {
             handler,
             options,
             Some(stats),
+            false,
+        )
+    }
+
+    /// 绑定并启动（HTTPS + **同端口明文 HTTP**），并把连接数统计写入 `stats`。
+    #[cfg(feature = "net-tls")]
+    pub fn bind_tls_dual_with_stats(
+        addr: &str,
+        thread_name: &str,
+        cert_pem: &[u8],
+        key_pem: &[u8],
+        handler: HttpHandler,
+        options: HttpServerOptions,
+        stats: ConnStats,
+    ) -> Result<Self, String> {
+        Self::bind_inner(
+            addr,
+            thread_name,
+            Some((cert_pem.to_vec(), key_pem.to_vec())),
+            handler,
+            options,
+            Some(stats),
+            true,
         )
     }
 
@@ -149,6 +194,7 @@ impl Listener {
         handler: HttpHandler,
         options: HttpServerOptions,
         stats: Option<ConnStats>,
+        dual_plain: bool,
     ) -> Result<Self, String> {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<SocketAddr, String>>();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
@@ -169,7 +215,13 @@ impl Listener {
                 runtime.block_on(async move {
                     let bound = match tls {
                         #[cfg(feature = "net-tls")]
-                        Some((cert, key)) => HttpServer::bind_tls(&addr_text, &cert, &key).await,
+                        Some((cert, key)) => {
+                            if dual_plain {
+                                HttpServer::bind_tls_dual(&addr_text, &cert, &key).await
+                            } else {
+                                HttpServer::bind_tls(&addr_text, &cert, &key).await
+                            }
+                        }
                         #[cfg(not(feature = "net-tls"))]
                         Some(_) => {
                             let _ = ready_tx
