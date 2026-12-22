@@ -1085,15 +1085,7 @@ pub fn disks() -> Vec<DiskItem> {
     #[cfg(target_os = "linux")]
     {
         let mut out = Vec::new();
-        for (dev, mp, fs) in super::disk::list_mounts() {
-            if !dev.starts_with("/dev/") {
-                continue;
-            }
-            // 八进制转义还原（\040 等）；过滤引导分区与系统虚拟文件系统（对齐 DHDeploy `IsTemporaryVolume`）
-            let mount = super::disk::unescape_mount(&mp);
-            if super::disk::is_temporary_mount(&mount, Some(&fs)) {
-                continue;
-            }
+        for (_dev, mount, fs) in pick_primary_mounts(super::disk::list_mounts()) {
             let (total, free, ok) = match super::disk::usage_bytes(&mount) {
                 Some((t, a)) => (t, a, true),
                 None => (0, 0, false),
@@ -1115,6 +1107,43 @@ pub fn disks() -> Vec<DiskItem> {
     {
         Vec::new() // macOS 待实机补充
     }
+}
+
+/// 从 `/proc/mounts` 选每个块设备的**主挂载点**（跨平台纯逻辑，便于单测）。
+///
+/// Synology 等 NAS 会把同一块盘以 bind/subvolume 方式重复挂载到
+/// `/volume1/@docker`、`/volume1/@docker/btrfs`、`@appdata/ContainerManager/...` 等路径，
+/// 原实现逐条输出就会在资源页出现多张容量完全相同的磁盘卡片。
+/// 规则：按设备去重，同一设备保留**路径最短**的挂载点（主挂载点一定比它下面的 bind 路径短），
+/// 并按设备首次出现顺序返回。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn pick_primary_mounts(
+    mounts: Vec<(String, String, String)>,
+) -> Vec<(String, String, String)> {
+    use std::collections::HashMap;
+    let mut by_dev: HashMap<String, (String, String, String)> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for (dev, mp, fs) in mounts {
+        if !dev.starts_with("/dev/") {
+            continue;
+        }
+        // 八进制转义还原（\040 等）；过滤引导分区与系统虚拟文件系统（对齐 DHDeploy `IsTemporaryVolume`）
+        let mount = super::disk::unescape_mount(&mp);
+        if super::disk::is_temporary_mount(&mount, Some(&fs)) {
+            continue;
+        }
+        let replace = match by_dev.get(&dev) {
+            None => true,
+            Some(old) => mount.len() < old.1.len(),
+        };
+        if replace {
+            if !by_dev.contains_key(&dev) {
+                order.push(dev.clone());
+            }
+            by_dev.insert(dev.clone(), (dev, mount, fs));
+        }
+    }
+    order.into_iter().filter_map(|d| by_dev.remove(&d)).collect()
 }
 
 /// 全部就绪磁盘的用量列表：`(已用 MB, 总量 MB, 名称)`。
@@ -1223,6 +1252,25 @@ Shmem:            100000 kB
             ),
             (2000, 1, 6, 1, 12, 34, 56, 789)
         );
+    }
+
+    #[test]
+    fn pick_primary_mounts_dedupes_synology_bind_mounts() {
+        let mounts = vec![
+            ("/dev/md2".into(), "/volume1/@docker".into(), "btrfs".into()),
+            ("/dev/md2".into(), "/volume1".into(), "btrfs".into()),
+            ("/dev/md2".into(), "/volume1/@docker/btrfs".into(), "btrfs".into()),
+            (
+                "/dev/md2".into(),
+                "/volume1/@appdata/ContainerManager/all_shares".into(),
+                "btrfs".into(),
+            ),
+            ("/dev/md3".into(), "/volume2".into(), "btrfs".into()),
+            ("tmpfs".into(), "/run".into(), "tmpfs".into()),
+        ];
+        let got = pick_primary_mounts(mounts);
+        let names: Vec<&str> = got.iter().map(|(_, m, _)| m.as_str()).collect();
+        assert_eq!(names, vec!["/volume1", "/volume2"], "同一设备只保留路径最短的主挂载点");
     }
 
     #[test]
