@@ -717,17 +717,28 @@ impl std::fmt::Debug for WsServerBinary {
 }
 
 /// 服务端发送命令（单一写通道串行化）。
+///
+/// **D22 每连接内存**：`mpsc::channel(n)` 会**立即**分配一块 `BLOCK_CAP = 32` 个槽的缓冲，
+/// 槽宽 = `size_of::<ServerCmd>()`。原先 `Text { String, Option<oneshot::Sender> }`（以及含 `Bytes`
+/// 的 `Binary`）使槽宽 ≈ 48 B → 每连接固定 ≈ 1.6 KB；把负载装箱后槽宽 16 B → 块 ≈ 0.6 KB。
 enum ServerCmd {
-    Text {
-        text: String,
-        ack: Option<oneshot::Sender<bool>>,
-    },
-    Binary {
-        data: Bytes,
-        ack: Option<oneshot::Sender<bool>>,
-    },
+    Text(Box<TextCmd>),
+    Binary(Box<BinaryCmd>),
     Close,
 }
+
+struct TextCmd {
+    text: String,
+    ack: Option<oneshot::Sender<bool>>,
+}
+
+struct BinaryCmd {
+    data: Bytes,
+    ack: Option<oneshot::Sender<bool>>,
+}
+
+// 槽宽必须 <= 16 B（否则 mpsc 初始块 ×32 会把每连接内存拉高）
+const _: () = assert!(std::mem::size_of::<ServerCmd>() <= 16);
 
 /// 服务端连接句柄（可克隆；多任务并发发送经单一写通道天然串行）。
 #[derive(Clone)]
@@ -758,10 +769,10 @@ impl WsServerConn {
 
     /// 发送文本（fire-and-forget；未连接或队列满返回 `false`）。
     pub fn send_text(&self, text: impl Into<String>) -> bool {
-        self.send_cmd(ServerCmd::Text {
+        self.send_cmd(ServerCmd::Text(Box::new(TextCmd {
             text: text.into(),
             ack: None,
-        })
+        })))
     }
 
     /// 发送二进制帧（fire-and-forget；未连接或队列满返回 `false`）。
@@ -769,10 +780,10 @@ impl WsServerConn {
     /// 文件分片等大流量场景推荐——与文本共用单一写通道（天然串行，
     /// WebSocket 不允许并发发送）。
     pub fn send_binary(&self, data: impl Into<Bytes>) -> bool {
-        self.send_cmd(ServerCmd::Binary {
+        self.send_cmd(ServerCmd::Binary(Box::new(BinaryCmd {
             data: data.into(),
             ack: None,
-        })
+        })))
     }
 
     /// 发送命令（统一未连接判定与溢出处理）。
@@ -803,10 +814,10 @@ impl WsServerConn {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
-            .send(ServerCmd::Text {
+            .send(ServerCmd::Text(Box::new(TextCmd {
                 text: text.into(),
                 ack: Some(tx),
-            })
+            })))
             .await
             .is_err()
         {
@@ -826,10 +837,10 @@ impl WsServerConn {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
-            .send(ServerCmd::Binary {
+            .send(ServerCmd::Binary(Box::new(BinaryCmd {
                 data: data.into(),
                 ack: Some(tx),
-            })
+            })))
             .await
             .is_err()
         {
@@ -919,13 +930,14 @@ where
     let (rx, mut tx) = ws.split(tokio::io::split);
     let mut reader = FragmentCollectorRead::new(rx);
 
-    // 空闲看门狗（可选；任何帧到达即刷新）
-    let idle_every = options
-        .idle_timeout
-        .map(|d| std::cmp::max(d / 3, Duration::from_millis(100)))
-        .unwrap_or(Duration::from_secs(3600));
-    let mut idle_timer = tokio::time::interval(idle_every);
-    idle_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // 空闲看门狗（可选；`idle_timeout=None` 时**不创建定时器**——100 万连接下每连接一个
+    // 定时器条目是白白的时间轮开销；需要判活时用帧层 ping + 该看门狗）
+    let mut idle_timer = options.idle_timeout.map(|d| {
+        let every = std::cmp::max(d / 3, Duration::from_millis(100));
+        let mut t = tokio::time::interval(every);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        t
+    });
     let mut last_activity = Instant::now();
     let mut send_fn = noop_send;
 
@@ -944,7 +956,8 @@ where
     let reason = loop {
         let step: Option<String> = tokio::select! {
             cmd = cmd_rx.recv() => match cmd {
-                Some(ServerCmd::Text { text, ack }) => {
+                Some(ServerCmd::Text(c)) => {
+                    let TextCmd { text, ack } = *c;
                     let res = tx
                         .write_frame(Frame::text(Payload::Owned(text.into_bytes())))
                         .await;
@@ -956,7 +969,8 @@ where
                         Err(e) => Some(format!("发送失败: {e}")),
                     }
                 }
-                Some(ServerCmd::Binary { data, ack }) => {
+                Some(ServerCmd::Binary(c)) => {
+                    let BinaryCmd { data, ack } = *c;
                     let res = tx
                         .write_frame(Frame::binary(Payload::Owned(data.to_vec())))
                         .await;
@@ -1062,7 +1076,7 @@ where
                 }
                 Err(e) => Some(format!("读取结束: {e}")),
             },
-            _ = idle_timer.tick() => {
+            _ = maybe_tick(&mut idle_timer) => {
                 if let Some(d) = options.idle_timeout {
                     if last_activity.elapsed() > d {
                         Some(format!(
@@ -1125,7 +1139,8 @@ where
 {
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
-            ServerCmd::Text { text, ack } => {
+            ServerCmd::Text(c) => {
+                let TextCmd { text, ack } = *c;
                 let res = tx
                     .write_frame(Frame::text(Payload::Owned(text.into_bytes())))
                     .await;
@@ -1136,7 +1151,8 @@ where
                     return Some(format!("发送失败: {e}"));
                 }
             }
-            ServerCmd::Binary { data, ack } => {
+            ServerCmd::Binary(c) => {
+                let BinaryCmd { data, ack } = *c;
                 let res = tx
                     .write_frame(Frame::binary(Payload::Owned(data.to_vec())))
                     .await;
