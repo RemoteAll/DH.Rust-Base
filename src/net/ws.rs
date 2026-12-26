@@ -20,6 +20,7 @@
 //! 消息分发、可选服务端主动 Ping 保活（`server_ping`）与慢消费者溢出断开
 //! （`close_on_send_overflow`）、发送经单一写通道串行化。
 
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -737,34 +738,120 @@ struct BinaryCmd {
     ack: Option<oneshot::Sender<bool>>,
 }
 
-// 槽宽必须 <= 16 B（否则 mpsc 初始块 ×32 会把每连接内存拉高）
+// 槽宽必须 <= 16 B（否则队列扩容时每槽开销偏高）
 const _: () = assert!(std::mem::size_of::<ServerCmd>() <= 16);
 
-/// 服务端连接句柄（可克隆；多任务并发发送经单一写通道天然串行）。
+/// 服务端连接句柄（可克隆；多任务并发发送经单一写队列天然串行）。
 #[derive(Clone)]
 pub struct WsServerConn {
-    cmd_tx: mpsc::Sender<ServerCmd>,
-    connected: Arc<AtomicBool>,
-    /// 溢出/强制关闭的内部信号（会话循环监听）
     signal: Arc<ConnSignal>,
 }
 
-/// 发送队列溢出 / 强制关闭的内部信号（会话循环监听收尾）。
+/// 每连接的发送队列 + 控制信号（会话循环监听）。
+///
+/// **D22 每连接内存**：原先用 `tokio::sync::mpsc::channel(cap)`，实测每连接固定
+/// 512 B（`Arc<Chan<ServerCmd, Semaphore>>`）+ 544 B（`Block` 32 槽）= **1056 B**，
+/// 与容量无关、空闲连接也要付（栈证据见 `docs/IM需求与架构.md` §27.6 的分配栈归因）。
+/// 换成 `VecDeque`（`new()` 不分配）+ 两个 `Notify` 后，未发送过的空闲连接这部分为 **0 B**。
 struct ConnSignal {
-    /// 队列溢出标记（慢消费者保护；置位后会话循环写 Close 并断开）
+    /// 待发队列（首次发送才分配）
+    queue: Mutex<VecDeque<ServerCmd>>,
+    /// 队列上限（超过即视为慢消费者）
+    cap: usize,
+    /// 队列溢出时是否直接断开
+    close_on_overflow: bool,
+    /// 溢出标记（慢消费者保护；置位后会话循环写 Close 并断开）
     overflow: AtomicBool,
     /// 强制关闭标记（`close()` 在队列满时无法排队，改由会话循环收尾）
     force_close: AtomicBool,
-    /// 唤醒会话循环
+    /// 会话已结束（此后发送一律失败）
+    closed: AtomicBool,
+    /// 唤醒会话循环（入队 / 溢出 / 强制关闭 / 关闭）
     notify: Notify,
-    /// 是否启用溢出断开（来自 [`WsServerOptions::close_on_send_overflow`]）
-    close_on_overflow: bool,
+    /// 腾出空位（`send_*_wait` 等队列有空位）
+    space: Notify,
+}
+
+impl ConnSignal {
+    fn new(cap: usize, close_on_overflow: bool) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            cap: cap.max(1),
+            close_on_overflow,
+            overflow: AtomicBool::new(false),
+            force_close: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            notify: Notify::new(),
+            space: Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, VecDeque<ServerCmd>> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 取一条待发命令；没有则 `None`。
+    fn pop(&self) -> Option<ServerCmd> {
+        let mut q = self.lock();
+        let cmd = q.pop_front();
+        drop(q);
+        if cmd.is_some() {
+            // 可能有 `send_*_wait` 在等空位
+            self.space.notify_one();
+        }
+        cmd
+    }
+
+    /// 非阻塞入队（队列满返回 `false`）。
+    fn push(&self, cmd: ServerCmd) -> bool {
+        let mut q = self.lock();
+        if q.len() >= self.cap {
+            return false;
+        }
+        q.push_back(cmd);
+        drop(q);
+        self.notify.notify_one();
+        true
+    }
+}
+
+/// 会话循环监听的发送侧事件。
+enum SendEvent {
+    Cmd(ServerCmd),
+    /// 慢消费者溢出（写 Close 并断开）
+    Overflow,
+    /// 队列满时的强制关闭
+    ForceClose,
+    /// 会话已收尾
+    Closed,
+}
+
+/// 等服务事件：先入位 waiter 再查状态，避免漏通知。
+async fn next_send_event(sig: &ConnSignal) -> SendEvent {
+    loop {
+        let notified = sig.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Some(c) = sig.pop() {
+            return SendEvent::Cmd(c);
+        }
+        if sig.overflow.load(Ordering::Relaxed) {
+            return SendEvent::Overflow;
+        }
+        if sig.force_close.load(Ordering::Relaxed) {
+            return SendEvent::ForceClose;
+        }
+        if sig.closed.load(Ordering::Relaxed) {
+            return SendEvent::Closed;
+        }
+        notified.await;
+    }
 }
 
 impl WsServerConn {
     /// 当前是否已连接。
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        !self.signal.closed.load(Ordering::Acquire)
     }
 
     /// 发送文本（fire-and-forget；未连接或队列满返回 `false`）。
@@ -791,18 +878,39 @@ impl WsServerConn {
         if !self.is_connected() {
             return false;
         }
-        match self.cmd_tx.try_send(cmd) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                // 慢消费者：启用保护时通知会话循环收尾（写 Close 并断开）
-                if self.signal.close_on_overflow
-                    && !self.signal.overflow.swap(true, Ordering::Relaxed)
-                {
-                    self.signal.notify.notify_one();
-                }
-                false
+        if self.signal.push(cmd) {
+            return true;
+        }
+        // 慢消费者：启用保护时通知会话循环收尾（写 Close 并断开）
+        if self.signal.close_on_overflow && !self.signal.overflow.swap(true, Ordering::Relaxed) {
+            self.signal.notify.notify_one();
+        }
+        false
+    }
+
+    /// 队列有空位时入队（满则等）；返回 `false` 表示连接已关闭。
+    async fn enqueue_wait(&self, cmd: ServerCmd) -> bool {
+        let mut pending = Some(cmd);
+        loop {
+            if !self.is_connected() {
+                return false;
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+            {
+                let mut q = self.signal.lock();
+                if self.signal.closed.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if q.len() < self.signal.cap {
+                    if let Some(c) = pending.take() {
+                        q.push_back(c);
+                    }
+                    drop(q);
+                    self.signal.notify.notify_one();
+                    return true;
+                }
+            }
+            // 队列满：先入位 waiter（`notify_one` 会存 permit，不会漏）再等腾位
+            self.signal.space.notified().await;
         }
     }
 
@@ -812,14 +920,12 @@ impl WsServerConn {
             return Err(WsError::Closed);
         }
         let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(ServerCmd::Text(Box::new(TextCmd {
+        if !self
+            .enqueue_wait(ServerCmd::Text(Box::new(TextCmd {
                 text: text.into(),
                 ack: Some(tx),
             })))
             .await
-            .is_err()
         {
             return Err(WsError::Closed);
         }
@@ -835,14 +941,12 @@ impl WsServerConn {
             return Err(WsError::Closed);
         }
         let (tx, rx) = oneshot::channel();
-        if self
-            .cmd_tx
-            .send(ServerCmd::Binary(Box::new(BinaryCmd {
+        if !self
+            .enqueue_wait(ServerCmd::Binary(Box::new(BinaryCmd {
                 data: data.into(),
                 ack: Some(tx),
             })))
             .await
-            .is_err()
         {
             return Err(WsError::Closed);
         }
@@ -857,14 +961,11 @@ impl WsServerConn {
     /// 队列满时（慢消费者）改由会话循环直接收尾（写 Close 并断开），
     /// 保证关闭请求不丢失。
     pub fn close(&self) {
-        match self.cmd_tx.try_send(ServerCmd::Close) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                if !self.signal.force_close.swap(true, Ordering::Relaxed) {
-                    self.signal.notify.notify_one();
-                }
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        if self.signal.push(ServerCmd::Close) {
+            return;
+        }
+        if !self.signal.force_close.swap(true, Ordering::Relaxed) {
+            self.signal.notify.notify_one();
         }
     }
 }
@@ -908,17 +1009,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let rt = tokio::runtime::Handle::current();
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<ServerCmd>(options.send_queue.max(1));
-    let connected = Arc::new(AtomicBool::new(true));
-    let signal = Arc::new(ConnSignal {
-        overflow: AtomicBool::new(false),
-        force_close: AtomicBool::new(false),
-        notify: Notify::new(),
-        close_on_overflow: options.close_on_send_overflow,
-    });
+    let signal = Arc::new(ConnSignal::new(
+        options.send_queue,
+        options.close_on_send_overflow,
+    ));
     let conn = WsServerConn {
-        cmd_tx,
-        connected: connected.clone(),
         signal: signal.clone(),
     };
 
@@ -955,8 +1050,8 @@ where
 
     let reason = loop {
         let step: Option<String> = tokio::select! {
-            cmd = cmd_rx.recv() => match cmd {
-                Some(ServerCmd::Text(c)) => {
+            ev = next_send_event(&signal) => match ev {
+                SendEvent::Cmd(ServerCmd::Text(c)) => {
                     let TextCmd { text, ack } = *c;
                     let res = tx
                         .write_frame(Frame::text(Payload::Owned(text.into_bytes())))
@@ -969,7 +1064,7 @@ where
                         Err(e) => Some(format!("发送失败: {e}")),
                     }
                 }
-                Some(ServerCmd::Binary(c)) => {
+                SendEvent::Cmd(ServerCmd::Binary(c)) => {
                     let BinaryCmd { data, ack } = *c;
                     let res = tx
                         .write_frame(Frame::binary(Payload::Owned(data.to_vec())))
@@ -982,13 +1077,29 @@ where
                         Err(e) => Some(format!("发送失败: {e}")),
                     }
                 }
-                Some(ServerCmd::Close) => {
+                SendEvent::Cmd(ServerCmd::Close) => {
                     let _ = tx
                         .write_frame(Frame::close(1000, "服务端关闭".as_bytes()))
                         .await;
                     Some("服务端关闭连接".to_string())
                 }
-                None => Some("命令通道关闭".to_string()),
+                SendEvent::Overflow => {
+                    // 溢出：写 Close 带超时兜底（客户端完全不读时 TCP 背压会让写卡住，
+                    // 不能无限等待——3 秒后直接结束会话）
+                    let reason = format!(
+                        "发送队列溢出（慢消费者，上限 {} 帧），已断开",
+                        options.send_queue
+                    );
+                    let close = tx.write_frame(Frame::close(1000, b""));
+                    let _ = tokio::time::timeout(Duration::from_secs(3), close).await;
+                    Some(reason)
+                }
+                SendEvent::ForceClose => {
+                    let close = tx.write_frame(Frame::close(1000, b""));
+                    let _ = tokio::time::timeout(Duration::from_secs(3), close).await;
+                    Some("服务端关闭连接".to_string())
+                }
+                SendEvent::Closed => Some("命令通道关闭".to_string()),
             },
             frame = reader.read_frame(&mut send_fn) => match frame {
                 Ok(frame) => {
@@ -1020,7 +1131,7 @@ where
                                     // 读→处理→写同一任务完成；处理后立即就地冲刷排队发送，
                                     // 省掉一次任务唤醒（高吞吐场景关键路径，基准见 tools/bench-net）
                                     handler(msg);
-                                    flush_pending(&mut cmd_rx, &mut tx).await
+                                    flush_pending(&signal, &mut tx).await
                                 } else {
                                     // 隔离模式：handler 在专用执行器线程执行（对齐 C# Task.Run 语义）——
                                     // 即使阻塞也不占用异步工作线程（读循环与发送不受影响）
@@ -1045,7 +1156,7 @@ where
                                 if options.inline_handlers {
                                     // 内联模式：会话循环内就地处理（与 on_message 同策略）
                                     handler(msg);
-                                    flush_pending(&mut cmd_rx, &mut tx).await
+                                    flush_pending(&signal, &mut tx).await
                                 } else {
                                     // 隔离模式：handler 在专用执行器线程执行
                                     let rt = rt.clone();
@@ -1098,31 +1209,15 @@ where
                     Err(e) => Some(format!("Ping 发送失败: {e}")),
                 }
             }
-            _ = signal.notify.notified() => {
-                // 溢出/强制关闭信号：写通道已无法承接（队列满或已请求关闭），
-                // 由会话循环直接写 Close 帧收尾（队列中未送达的消息一并丢弃——
-                // 对应客户端已不消费的场景）
-                let reason = if signal.overflow.load(Ordering::Relaxed) {
-                    format!(
-                        "发送队列溢出（慢消费者，上限 {} 帧），已断开",
-                        options.send_queue
-                    )
-                } else {
-                    "服务端关闭连接".to_string()
-                };
-                // 写 Close 带超时兜底（客户端完全不读时 TCP 背压会让写卡住，
-                // 不能无限等待——3 秒后直接结束会话）
-                let close = tx.write_frame(Frame::close(1000, b""));
-                let _ = tokio::time::timeout(Duration::from_secs(3), close).await;
-                Some(reason)
-            }
         };
         if let Some(r) = step {
             break r;
         }
     };
 
-    connected.store(false, Ordering::Release);
+    signal.closed.store(true, Ordering::Release);
+    signal.notify.notify_waiters();
+    signal.space.notify_waiters();
     if let Some(cb) = &hooks.on_close {
         cb(conn, reason.clone());
     }
@@ -1131,13 +1226,13 @@ where
 
 /// 就地冲刷已排队的发送命令（内联模式：同任务内完成读→处理→写；返回 `Some` 即应结束会话）。
 async fn flush_pending<W>(
-    cmd_rx: &mut mpsc::Receiver<ServerCmd>,
+    signal: &ConnSignal,
     tx: &mut fastwebsockets::WebSocketWrite<W>,
 ) -> Option<String>
 where
     W: AsyncWrite + Unpin,
 {
-    while let Ok(cmd) = cmd_rx.try_recv() {
+    while let Some(cmd) = signal.pop() {
         match cmd {
             ServerCmd::Text(c) => {
                 let TextCmd { text, ack } = *c;

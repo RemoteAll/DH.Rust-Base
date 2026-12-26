@@ -1018,7 +1018,7 @@ async fn run_connection(
     tls: Option<ServerTlsAcceptor>,
     handler: HttpHandler,
     options: HttpServerOptions,
-    _guard: ConnGuard,
+    guard: ConnGuard,
     dual_plain: bool,
 ) {
     let _ = dual_plain;
@@ -1035,7 +1035,7 @@ async fn run_connection(
             if let Ok(n) = tcp.peek(&mut first).await {
                 if n > 0 && first[0] != 0x16 {
                     if dual_plain {
-                        serve_connection(tcp, remote, handler, options).await;
+                        serve_connection(tcp, remote, handler, options, guard).await;
                         return;
                     }
                     let Some(https_port) = options.https_redirect_port else {
@@ -1061,7 +1061,7 @@ async fn run_connection(
                                 redirect_to_https(&req, https_port)
                             }
                         });
-                        serve_connection(tcp, remote, plain, options).await;
+                        serve_connection(tcp, remote, plain, options, guard).await;
                         return;
                     }
                     // 注意：参数名 `handler` 遮蔽了同名构造函数，这里必须走全路径；
@@ -1069,19 +1069,19 @@ async fn run_connection(
                     let redirect = crate::net::http::handler(move |req: HttpRequest| async move {
                         redirect_to_https(&req, https_port)
                     });
-                    serve_connection(tcp, remote, redirect, options).await;
+                    serve_connection(tcp, remote, redirect, options, guard).await;
                     return;
                 }
             }
         }
         if let Ok(stream) = acceptor.accept(tcp).await {
-            serve_connection(stream, remote, handler, options).await;
+            serve_connection(stream, remote, handler, options, guard).await;
         }
         return;
     }
     #[cfg(not(feature = "net-tls"))]
     let _ = tls;
-    serve_connection(tcp, remote, handler, options).await;
+    serve_connection(tcp, remote, handler, options, guard).await;
 }
 
 /// 把明文请求 301 到同端口的 https（保留 path 与查询串）。
@@ -1126,14 +1126,19 @@ fn is_loopback_peer(remote: &str) -> bool {
 
 /// 单连接服务（hyper HTTP/1.1 + 升级支持）。
 ///
-/// 升级后的 WS 会话由**本任务就地继续驱动**（不 spawn 独立任务）：在
-/// “每连接独立线程”模式下 `block_on` 返回即销毁运行时，会让被 spawn 的会话
-/// 任务被连带取消（曾表现为 101 后连接被 RST）；就地续跑同时少一次任务跳转。
+/// 升级后的 WS 会话：分片池 / 主运行时模式（`!thread_per_connection`）下拆到**独立任务**，
+/// 本任务立即结束。**D22 每连接内存**：`run_connection` Future ≈ 2456 B（其中 hyper 连接状态
+/// 占大头），而 WS 会话 Future ≈ 1256 B；不拆的话外层任务全程背着 2456 B（实测 tokio 任务分配
+/// 2817 B/连接），拆后只剩 WS 任务 ≈ 1352 B。
+///
+/// 每连接独立线程模式仍就地续跑——那里 `block_on` 返回即销毁运行时，spawn 的会话会被连带取消
+/// （曾表现为 101 后连接被 RST）。
 async fn serve_connection<S>(
     stream: S,
     remote: Option<String>,
     handler: HttpHandler,
     options: HttpServerOptions,
+    guard: ConnGuard,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -1141,6 +1146,7 @@ async fn serve_connection<S>(
         Arc::new(Mutex::new(None));
     // 会话配置先取出（options 会被闭包 move）
     let ws_options = options.ws.clone();
+    let spawn_ws = !options.thread_per_connection;
     let header_timeout = options.header_timeout;
     let request_timeout = options.request_timeout;
     let slot = upgrade_slot.clone();
@@ -1174,7 +1180,7 @@ async fn serve_connection<S>(
         .with_upgrades()
         .await;
 
-    // 若本次连接请求过升级：等待 hyper 完成 IO 移交并就地驱动会话
+    // 若本次连接请求过升级：等待 hyper 完成 IO 移交并驱动会话
     let pending = {
         let mut guard = upgrade_slot.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
@@ -1182,6 +1188,15 @@ async fn serve_connection<S>(
     if let Some((on_upgrade, hooks)) = pending {
         if let Ok(upgraded) = on_upgrade.await {
             let io = TokioIo::new(upgraded);
+            if spawn_ws {
+                // 连接守卫随会话走（max_connections 名额与统计到会话结束才归还）
+                tokio::spawn(async move {
+                    let _conn_guard = guard;
+                    ws::run_server_session(io, hooks, ws_options).await;
+                });
+                return;
+            }
+            let _conn_guard = guard;
             ws::run_server_session(io, hooks, ws_options).await;
         }
     }
@@ -1823,5 +1838,67 @@ mod envelope_tests {
         let frame = body.frame().await.expect("第 2 块").expect("帧正常");
         assert_eq!(frame.into_data().unwrap().as_ref(), b"data: b\n\n");
         assert!(body.frame().await.is_none(), "发送端 drop 后应结束");
+    }
+}
+
+/// D22 每连接内存：量「每连接任务里常驻的 Future 大小」。
+///
+/// tokio `spawn` 的任务分配 ≈ `sizeof(Future) + Task 头`，所以这里的数字就是
+/// 每连接内存的地板；升级成 WebSocket 后 `serve_connection` 就地续跑
+/// `ws::run_server_session`，两者是**嵌套**关系（外层 Future 把内层 1256 B 也包进去）。
+#[cfg(test)]
+mod conn_size_tests {
+    use super::*;
+
+    #[test]
+    fn per_connection_future_sizes() {
+        println!(
+            "size_of HttpServerOptions = {} B",
+            std::mem::size_of::<HttpServerOptions>()
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (a, _b) = tokio::io::duplex(64);
+            let h = handler(|_req: HttpRequest| async move {
+                HttpOutcome::Response(HttpResponse::text(200, "ok"))
+            });
+            let guard0 = ConnGuard {
+                limit: Arc::new(AtomicUsize::new(0)),
+                stats: None,
+            };
+            let fut = serve_connection(
+                a,
+                Some("127.0.0.1:9".to_string()),
+                h.clone(),
+                HttpServerOptions::default(),
+                guard0,
+            );
+            println!(
+                "size_of serve_connection(Duplex) Future = {} B",
+                std::mem::size_of_val(&fut)
+            );
+            drop(fut);
+
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = l.local_addr().expect("addr");
+            let c = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let (s, _) = l.accept().await.expect("accept");
+            let guard = ConnGuard {
+                limit: Arc::new(AtomicUsize::new(0)),
+                stats: None,
+            };
+            let fut2 = run_connection(s, None, h, HttpServerOptions::default(), guard, false);
+            println!(
+                "size_of run_connection(TcpStream) Future = {} B",
+                std::mem::size_of_val(&fut2)
+            );
+            drop(fut2);
+            drop(c);
+        });
     }
 }
