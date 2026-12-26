@@ -616,6 +616,44 @@ pub struct HttpServer {
     dual_plain: bool,
 }
 
+/// 监听 backlog。
+///
+/// `TcpListener::bind` 经 mio 固定用 **128**（与 std 相同）—— 高并发建连洪峰（如 8000
+/// 并发 WS 握手）会把 SYN/accept 队列打满，内核直接回 RST，客户端看到 `WSAECONNREFUSED`
+/// （「由于目标计算机积极拒绝，无法连接」）。这里显式指定 backlog：Windows 真生效，
+/// Linux 由内核按 `net.core.somaxconn` 自行截断（写大不吃亏）。
+pub const DEFAULT_BACKLOG: u32 = 32768;
+
+/// 显式 backlog 的监听绑定（逐地址尝试，行为与 `TcpListener::bind` 一致）。
+async fn bind_tcp(
+    addr: impl tokio::net::ToSocketAddrs,
+    backlog: u32,
+) -> std::io::Result<TcpListener> {
+    use tokio::net::TcpSocket;
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+    let mut last_err: Option<std::io::Error> = None;
+    for a in addrs {
+        let sock = match a {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        // 与 mio 一致：非 Windows 开 SO_REUSEADDR（重启后端口处于 TIME_WAIT 也能绑定）；
+        // Windows 不开（会允许端口抢占，mio/文档均不建议）。
+        #[cfg(not(windows))]
+        let _ = sock.set_reuseaddr(true);
+        match sock.bind(a).and_then(|()| sock.listen(backlog)) {
+            Ok(l) => return Ok(l),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "无法解析监听地址（无可用地址）",
+        )
+    }))
+}
+
 /// 连接统计（**跨平台精确计数**；与 [`HttpServerOptions`] 解耦，不改其字段）。
 ///
 /// 用法（监听层）：
@@ -688,7 +726,7 @@ impl ConnStats {
 impl HttpServer {
     /// 绑定监听地址（`127.0.0.1:0` 随机端口便于测试）。
     pub async fn bind(addr: impl tokio::net::ToSocketAddrs) -> std::io::Result<HttpServer> {
-        let listener = TcpListener::bind(addr).await?;
+        let listener = bind_tcp(addr, DEFAULT_BACKLOG).await?;
         Ok(HttpServer {
             listener,
             tls: None,
@@ -705,7 +743,7 @@ impl HttpServer {
     ) -> std::io::Result<HttpServer> {
         let config = super::tls::server_config(cert_pem, key_pem)?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = TcpListener::bind(addr).await?;
+        let listener = bind_tcp(addr, DEFAULT_BACKLOG).await?;
         Ok(HttpServer {
             listener,
             tls: Some(acceptor),
@@ -725,7 +763,7 @@ impl HttpServer {
     ) -> std::io::Result<HttpServer> {
         let config = super::tls::server_config(cert_pem, key_pem)?;
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = TcpListener::bind(addr).await?;
+        let listener = bind_tcp(addr, DEFAULT_BACKLOG).await?;
         Ok(HttpServer {
             listener,
             tls: Some(acceptor),
