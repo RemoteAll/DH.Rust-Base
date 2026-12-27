@@ -50,6 +50,13 @@ pub struct HttpClientOptions {
     /// 自定义根证书（PEM 内容，可含多张）——**追加**到系统/内置根之后（自签/内网 CA 的
     /// https 服务端场景，无需 `insecure_tls` 全跳过校验）；`insecure_tls` 为 true 时忽略本项。
     pub ca_pem: Option<Vec<u8>>,
+    /// 启用 keep-alive 连接池（默认 `false` = 每次请求新建 TCP 连接）。
+    ///
+    /// 节点间高频调用（集群批量转发 / 事件广播）打开：复用同 `scheme+host+port+TLS 选项` 的
+    /// 空闲连接，省掉每次请求的 TCP 握手。池只保存「请求已完成、响应体已读完」的连接
+    /// （每 host ≤4 条、空闲 ≤30s）；对端关闭 / 超时即丢弃，复用发送失败会换新连接重试一次。
+    /// 只在**长期存活**的 tokio 运行时里打开才有意义（`blocking_*` 这类每次新建运行时的入口请保持关闭）。
+    pub pool: bool,
 }
 
 impl Default for HttpClientOptions {
@@ -58,6 +65,7 @@ impl Default for HttpClientOptions {
             timeout: Duration::from_secs(30),
             insecure_tls: false,
             ca_pem: None,
+            pool: false,
         }
     }
 }
@@ -1057,8 +1065,70 @@ async fn execute_inner(
     options: &HttpClientOptions,
 ) -> Result<HttpResponse, HttpClientError> {
     let target = parse_url(url)?;
+    if options.pool {
+        return execute_pooled(method, &target, headers, content_type, body, options).await;
+    }
     let (_sender, res) =
         send_request(method, &target, headers, content_type, body, options).await?;
+    collect_response(res).await
+}
+
+/// 连接池路径（`HttpClientOptions::pool = true`）。
+///
+/// 先尝试复用池里的空闲连接；复用失败（对端刚关掉闲置连接）时丢弃该连接、换新连接重试一次。
+/// 响应体读完后若连接仍可用则归还池中，否则丢弃。
+async fn execute_pooled(
+    method: Method,
+    target: &ParsedUrl,
+    headers: &[(&str, &str)],
+    content_type: Option<&str>,
+    body: Vec<u8>,
+    options: &HttpClientOptions,
+) -> Result<HttpResponse, HttpClientError> {
+    let key = pool_key(target, options);
+    if let Some(mut sender) = pool::take(&key) {
+        let req = build_request(method.clone(), target, headers, content_type, body.clone())?;
+        if let Ok(res) = sender.send_request(req).await {
+            let out = collect_response(res).await?;
+            if sender.is_ready() {
+                pool::put(key, sender);
+            }
+            return Ok(out);
+        }
+    }
+    let (sender, res) =
+        send_request(method, target, headers, content_type, body, options).await?;
+    let out = collect_response(res).await?;
+    if sender.is_ready() {
+        pool::put(key, sender);
+    }
+    Ok(out)
+}
+
+/// 连接池 key：同 `scheme + host + port + TLS 选项` 才可复用（TLS 配置不同不能串用）。
+fn pool_key(target: &ParsedUrl, options: &HttpClientOptions) -> pool::Key {
+    use std::hash::{Hash as _, Hasher as _};
+    let ca_hash = match &options.ca_pem {
+        None => 0u64,
+        Some(pem) => {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            pem.hash(&mut h);
+            h.finish()
+        }
+    };
+    pool::Key {
+        tls: target.tls,
+        host: target.host.clone(),
+        port: target.port,
+        insecure_tls: options.insecure_tls,
+        ca_hash,
+    }
+}
+
+/// 读完整响应（状态码 + 头 + 体）。
+async fn collect_response(
+    res: hyper::Response<hyper::body::Incoming>,
+) -> Result<HttpResponse, HttpClientError> {
     let status = res.status().as_u16();
     let resp_headers: Vec<(String, String)> = res
         .headers()
@@ -1129,6 +1199,24 @@ async fn send_request(
         let _ = conn.await;
     });
 
+    let request = build_request(method, target, headers, content_type, body)?;
+
+    let mut sender = sender;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|e| HttpClientError::new(format!("发送请求失败: {e}")))?;
+    Ok((sender, response))
+}
+
+/// 构造请求（`send_request` 新建连接路径与连接池复用路径共用）。
+fn build_request(
+    method: Method,
+    target: &ParsedUrl,
+    headers: &[(&str, &str)],
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Result<Request<Full<Bytes>>, HttpClientError> {
     let host_header = if (target.tls && target.port == 443) || (!target.tls && target.port == 80) {
         target.host.clone()
     } else {
@@ -1147,16 +1235,105 @@ async fn send_request(
     for (k, v) in headers {
         builder = builder.header(*k, *v);
     }
-    let request = builder
+    builder
         .body(Full::new(Bytes::from(body)))
-        .map_err(|e| HttpClientError::new(format!("构造请求失败: {e}")))?;
+        .map_err(|e| HttpClientError::new(format!("构造请求失败: {e}")))
+}
 
-    let mut sender = sender;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|e| HttpClientError::new(format!("发送请求失败: {e}")))?;
-    Ok((sender, response))
+/// keep-alive 连接池（`HttpClientOptions::pool = true` 时启用）。
+///
+/// 只缓存「请求完成、响应体已读完」的空闲 `SendRequest`；HTTP/1.1 一条连接同一时刻只能承载
+/// 一个请求，所以按 key 以**栈**存取（取用即移出，用完再归还）。
+/// 注意：连接的后台任务绑在调用方的 tokio 运行时上 —— 只在长期存活的运行时（服务端 / 常驻
+/// 任务）里打开 `pool` 才有意义；每次新建运行时的入口（`blocking_*` 便利函数）请保持关闭。
+mod pool {
+    use super::Full;
+    use hyper::body::Bytes;
+    use hyper::client::conn::http1::SendRequest;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// 每个 host（key）最多保留的空闲连接数；超出直接丢弃。
+    pub(super) const MAX_PER_HOST: usize = 4;
+    /// 空闲连接最长保留时长；超过即丢弃（对端 keep-alive 超时通常 5~60s）。
+    pub(super) const IDLE_TTL: Duration = Duration::from_secs(30);
+    /// 全局空闲连接数上限（防止对不同主机的调用把连接堆在池里）。
+    const MAX_IDLE_TOTAL: usize = 64;
+
+    /// 池的 key：同协议 + 主机 + 端口 + TLS 选项才可复用。
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub(super) struct Key {
+        pub tls: bool,
+        pub host: String,
+        pub port: u16,
+        pub insecure_tls: bool,
+        pub ca_hash: u64,
+    }
+
+    struct Idle {
+        sender: SendRequest<Full<Bytes>>,
+        since: Instant,
+    }
+
+    static IDLE: OnceLock<Mutex<HashMap<Key, Vec<Idle>>>> = OnceLock::new();
+
+    fn map() -> &'static Mutex<HashMap<Key, Vec<Idle>>> {
+        IDLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// 取出一个可用空闲连接（优先最近归还的）；已关闭 / 过期的顺手丢弃。
+    pub(super) fn take(key: &Key) -> Option<SendRequest<Full<Bytes>>> {
+        let mut g = map().lock().ok()?;
+        let mut list = g.remove(key)?;
+        let now = Instant::now();
+        let mut out = None;
+        while let Some(idle) = list.pop() {
+            if idle.sender.is_closed() || now.duration_since(idle.since) > IDLE_TTL {
+                continue;
+            }
+            out = Some(idle.sender);
+            break;
+        }
+        if !list.is_empty() {
+            g.entry(key.clone()).or_default().extend(list);
+        }
+        out
+    }
+
+    /// 归还空闲连接；已关闭 / 超上限 / 池满则丢弃。
+    pub(super) fn put(key: Key, sender: SendRequest<Full<Bytes>>) {
+        if sender.is_closed() {
+            return;
+        }
+        let mut g = match map().lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let now = Instant::now();
+        let mut total = 0usize;
+        g.retain(|_, list| {
+            list.retain(|i| !i.sender.is_closed() && now.duration_since(i.since) <= IDLE_TTL);
+            total += list.len();
+            !list.is_empty()
+        });
+        if total >= MAX_IDLE_TOTAL {
+            return;
+        }
+        let list = g.entry(key).or_default();
+        if list.len() < MAX_PER_HOST {
+            list.push(Idle { sender, since: now });
+        }
+    }
+
+    /// 池中当前空闲连接总数（测试与观测）。
+    #[cfg(test)]
+    pub(super) fn idle_count() -> usize {
+        map()
+            .lock()
+            .map(|g| g.values().map(Vec::len).sum())
+            .unwrap_or(0)
+    }
 }
 
 #[cfg(feature = "http-tls")]
@@ -1351,6 +1528,7 @@ pub fn direct_json(call: DirectCall<'_>) -> Result<serde_json::Value, String> {
             timeout: call.timeout,
             insecure_tls: call.insecure_tls,
             ca_pem: None,
+            pool: false,
         };
         let headers: Vec<(&str, &str)> = if call.user_agent.trim().is_empty() {
             Vec::new()
@@ -1809,8 +1987,10 @@ mod tests {
     #[tokio::test]
     async fn download_to_file_at_offset_merges() {
         let captured = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+        // offset>0 时实现要求服务器按 Range 回 206（回 200 会明确报错 → 由调用方决定是否重下），
+        // 所以这里 mock 必须回 206 + Content-Range，否则断言不成立。
         let port = spawn_mock_server(
-            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld",
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 6-10/11\r\nContent-Length: 5\r\n\r\nworld",
             captured.clone(),
         )
         .await;
@@ -1827,7 +2007,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.status, 200);
+        assert_eq!(result.status, 206);
         assert_eq!(result.len, 5);
         assert_eq!(std::fs::read(&dest).unwrap(), b"hello-world");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1949,5 +2129,165 @@ mod tests {
         assert_eq!(result.error_body, b"{\"Success\":false}");
         assert!(!dest.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// keep-alive 模拟服务端（连接池测试用）。
+    ///
+    /// 行为参数：`close_header` = 响应带 `Connection: close`；`close_after` = 同一连接应答
+    /// 该次数后静默关闭（0 = 保持连接）。返回 (端口, accept 计数)。
+    async fn spawn_keepalive_server(
+        close_header: bool,
+        close_after: usize,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepts_srv = accepts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut served = 0usize;
+                    loop {
+                        let n = socket.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        while let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            buf.drain(..pos + 4);
+                            let rsp: &[u8] = if close_header {
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                            } else {
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+                            };
+                            if socket.write_all(rsp).await.is_err() {
+                                return;
+                            }
+                            served += 1;
+                            if close_header || (close_after > 0 && served >= close_after) {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        (port, accepts)
+    }
+
+    #[tokio::test]
+    async fn pooled_client_reuses_one_connection() {
+        use std::sync::atomic::Ordering;
+
+        let (port, accepts) = spawn_keepalive_server(false, 0).await;
+        let url = format!("http://127.0.0.1:{port}/ping");
+        let pooled = HttpClientOptions {
+            timeout: Duration::from_secs(3),
+            pool: true,
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            let rsp = get(&url, &[], &pooled).await.unwrap();
+            assert_eq!(rsp.status, 200);
+            assert_eq!(rsp.body_text(), "ok");
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "pool=true 时 3 次请求应复用同一条连接"
+        );
+
+        // pool=false（默认）：每次新建连接
+        let plain = HttpClientOptions {
+            timeout: Duration::from_secs(3),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let rsp = get(&url, &[], &plain).await.unwrap();
+            assert_eq!(rsp.body_text(), "ok");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 3, "默认（pool=false）每次都建新连接");
+    }
+
+    #[tokio::test]
+    async fn pooled_client_works_when_server_closes_connection() {
+        use std::sync::atomic::Ordering;
+
+        // 服务端每次应答都带 Connection: close → 连接不可复用，但请求仍必须成功
+        let (port, accepts) = spawn_keepalive_server(true, 0).await;
+        let url = format!("http://127.0.0.1:{port}/ping");
+        let pooled = HttpClientOptions {
+            timeout: Duration::from_secs(3),
+            pool: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let rsp = get(&url, &[], &pooled).await.unwrap();
+            assert_eq!(rsp.body_text(), "ok");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn pooled_client_retries_on_stale_connection() {
+        use std::sync::atomic::Ordering;
+
+        // 服务端应答 1 次后静默关闭（不发 Connection: close）→ 第二次请求会碰到已死连接，
+        // 连接池路径必须丢弃旧连接并换新连接重试成功
+        let (port, accepts) = spawn_keepalive_server(false, 1).await;
+        let url = format!("http://127.0.0.1:{port}/ping");
+        let pooled = HttpClientOptions {
+            timeout: Duration::from_secs(3),
+            pool: true,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let rsp = get(&url, &[], &pooled).await.unwrap();
+            assert_eq!(rsp.body_text(), "ok");
+        }
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    }
+
+    /// 连接池收益基准（`cargo test --lib --features net -- --ignored --nocapture perf_pool`）。
+    ///
+    /// 本机回环：只体现 TCP 握手 + HTTP 解析的差异；跨机（尤其 TLS）差距更大。
+    #[tokio::test]
+    #[ignore = "性能基准，按需手动运行"]
+    async fn perf_pool_vs_new_connection() {
+        const N: usize = 300;
+        let (port, accepts) = spawn_keepalive_server(false, 0).await;
+        let url = format!("http://127.0.0.1:{port}/ping");
+        for (label, pool) in [
+            ("pool=false（每次新建 TCP）", false),
+            ("pool=true（keep-alive 复用）", true),
+        ] {
+            let opts = HttpClientOptions {
+                timeout: Duration::from_secs(5),
+                pool,
+                ..Default::default()
+            };
+            // 预热（顺带把池建起来）
+            let _ = get(&url, &[], &opts).await.unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..N {
+                let rsp = get(&url, &[], &opts).await.unwrap();
+                assert_eq!(rsp.status, 200);
+            }
+            let d = t.elapsed();
+            println!(
+                "[{label}] ×{N}: {d:?} → {:.1}µs/请求（累计 accept={}）",
+                d.as_secs_f64() * 1e6 / N as f64,
+                accepts.load(std::sync::atomic::Ordering::SeqCst)
+            );
+        }
     }
 }

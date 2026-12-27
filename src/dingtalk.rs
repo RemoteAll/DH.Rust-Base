@@ -171,6 +171,7 @@ impl DingTalkBot {
             timeout: self.timeout,
             insecure_tls: self.insecure_tls,
             ca_pem: None,
+            pool: false,
         };
         let resp = http_client::request(
             "POST",
