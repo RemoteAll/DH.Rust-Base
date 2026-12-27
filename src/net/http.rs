@@ -1417,6 +1417,9 @@ fn is_compressible_type(content_type: &str) -> bool {
                 | "application/xhtml+xml"
                 | "application/manifest+json"
                 | "image/svg+xml"
+                // protobuf 二进制帧（D23）：实测「拉差 50 条」8.79 KB → gzip 0.93 KB；
+                // 不压的话比 JSON+gzip（1.02 KB）反而大，所以必须参与 gzip。
+                | "application/x-protobuf"
         )
 }
 
