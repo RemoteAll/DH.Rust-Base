@@ -85,6 +85,13 @@ pub mod login_guard;
 /// NewLife ApiClient 二进制 RPC（UDP；客户端与服务端同源，对齐 C# StarAgent 本地 RPC）。
 pub mod api_rpc;
 
+/// 同步（仅标准库）WebSocket 客户端：RFC 6455 握手 + 帧收发。
+///
+/// 与 `net::ws`（tokio 常驻会话客户端）互补：这里是**一问一答**的同步客户端，
+/// 给数据库驱动 / CLI 等同步阻塞调用方用，零额外依赖（2026-12-31 从 Pek.RCode 的
+/// SurrealDB 驱动下沉；实测 WS + 连接级鉴权比 HTTP + 每请求 Basic 快 15.8×）。
+pub mod ws_sync;
+
 /// 获取本机首选的局域网 IPv4 地址（对应 DH.NCore `NetHelper.MyIP()`）。
 ///
 /// 原理：向外部地址发起 UDP connect（不产生实际报文），由系统路由表选出出口网卡；
