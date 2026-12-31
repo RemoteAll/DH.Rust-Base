@@ -1217,11 +1217,12 @@ fn build_request(
     content_type: Option<&str>,
     body: Vec<u8>,
 ) -> Result<Request<Full<Bytes>>, HttpClientError> {
-    let host_header = if (target.tls && target.port == 443) || (!target.tls && target.port == 80) {
-        target.host.clone()
-    } else {
-        format!("{}:{}", target.host, target.port)
-    };
+    // Host 头**只写域名、不带端口**（2026-12-31，决策 §1167）：
+    // 非标准端口上跑的自建服务，前面常有 nginx / 云 LB / frp 之类的代理，它们会把 Host 规范成
+    // 「不含端口」（如 nginx 的 `proxy_set_header Host $host;`）；而 SigV4 之类把 Host 算进
+    // 签名的协议就会因此被判 `SignatureDoesNotMatch`。统一只发域名后，**签名用的 host 与
+    // 链路上任何一跳看到的 Host 恒等**（RFC 7230 允许 Host 省略端口，服务端按收到的原样用）。
+    let host_header = target.host.clone();
     let mut builder = Request::builder()
         .method(method)
         .uri(&target.path)
