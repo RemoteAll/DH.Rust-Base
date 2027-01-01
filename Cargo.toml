@@ -18,6 +18,8 @@ sha2 = "0.10"
 hmac = "0.12"
 # Base64 编解码（标准与 URL 安全；令牌/签名/传输场景）
 base64 = "0.22"
+# Argon2id 强口令散列（与 Pek.SSO Zig 侧 `$argon2id$…` PHC 串互通；仅用于「验证强散列」与「新写强散列」）
+argon2 = "0.5"
 # 可逆加密（AES-256-GCM；feature `secret`）——RustCrypto 同族，纯 Rust、可 zig 交叉编 musl
 aes-gcm = { version = "0.10", optional = true }
 # 配置序列化（JSON 配置读写，与 C# JsonConfigProvider 对应）

@@ -53,6 +53,11 @@ use sha2::Sha512;
 
 use super::{base64_encode, fixed_time_eq, hex_decode, md5_bytes};
 
+/// 强散列（Argon2id，PHC 字符串）前缀：`$argon2id$v=19$m=19456,t=2,p=1$<盐b64>$<散列b64>`。
+/// 与 `$算法$盐$散列`（C#/Rust 互通的旧格式）互不冲突：前缀不同、段数不同。
+/// **新口令可用 `hash_strong` 写强散列；老的 `md5+sha1` 等仍能验证且永不被降级。**
+pub const STRONG_PREFIX: &str = "$argon2id$";
+
 /// 默认算法（对齐 C# `SaltPasswordProvider.Algorithm` 缺省值）。
 pub const DEFAULT_ALGORITHM: &str = "sha512";
 
@@ -132,10 +137,16 @@ impl PasswordProvider {
     }
 
     /// 验证口令（含旧式明文/MD5、以及"前端已算好 MD5 传输"的兼容分支）。
+    /// 另外支持 **Argon2id 强散列**（`$argon2id$…` PHC 串，Pek.SSO Zig 节点写出的值）。
     pub fn verify(&self, password: &str, hash: &str) -> bool {
         let hash = hash.trim();
         if hash.is_empty() {
             return false;
+        }
+
+        // ———— 强散列（Argon2id PHC）：不参与 `$算法$盐$散列` 的 4 段切分 ————
+        if is_strong_hash(hash) {
+            return verify_strong(password, hash);
         }
 
         let parts: Vec<&str> = hash.split('$').collect();
@@ -215,11 +226,15 @@ impl PasswordProvider {
     }
 
     /// 该散列是否建议升级（旧式、或算法与当前配置不同）。
+    /// ★ 已是强散列（Argon2id）的**绝不回退**到旧算法（否则用 `md5+sha1` 目标会把它降级）。
     pub fn needs_upgrade(&self, hash: &str) -> bool {
         let hash = hash.trim();
         // 空口令：C# 在有明文时直接写入新格式
         if hash.is_empty() {
             return true;
+        }
+        if is_strong_hash(hash) {
+            return false;
         }
         let parts: Vec<&str> = hash.split('$').collect();
         if parts.len() != 4 || !parts[0].is_empty() {
@@ -318,6 +333,57 @@ pub fn verify_and_upgrade_with(
         }
     }
     (false, None)
+}
+
+// ————— 强散列（Argon2id；与 Pek.SSO Zig 侧 `zzig.password.hashStrong` 同格式同参数）————
+
+/// 是不是强散列（Argon2id PHC 串）。
+pub fn is_strong_hash(hash: &str) -> bool {
+    hash.trim().starts_with(STRONG_PREFIX)
+}
+
+/// 生成 Argon2id 强散列（PHC 串）。
+///
+/// 参数 = RustCrypto `Argon2::default()`：Argon2id / v19 / m=19456 KiB (19 MiB) / t=2 / p=1，
+/// 与 Zig 侧 `argon2.Params.owasp_2id`（OWASP 推荐值）**一致**；校验时以存储串里的参数为准，
+/// 所以将来调参后新旧值都能验。
+pub fn hash_strong(password: &str) -> String {
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    use rand::RngCore;
+
+    let mut salt_bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut salt_bytes);
+    let Ok(salt) = SaltString::encode_b64(&salt_bytes) else {
+        return String::new();
+    };
+    argon2::Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|h| h.to_string())
+        .unwrap_or_default()
+}
+
+/// 校验强散列（Argon2id PHC 串；版本/参数从串里读）。
+pub fn verify_strong(password: &str, hash: &str) -> bool {
+    use argon2::password_hash::{PasswordHash, PasswordVerifier};
+
+    match PasswordHash::new(hash.trim()) {
+        Ok(parsed) => argon2::Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// 验证 + 需要时升级到 Argon2id（`None` = 已是强散列，或验证失败）。
+pub fn verify_and_upgrade_strong(password: &str, hash: &str) -> (bool, Option<String>) {
+    if !verify(password, hash) {
+        return (false, None);
+    }
+    if is_strong_hash(hash) {
+        (true, None)
+    } else {
+        (true, Some(hash_strong(password)))
+    }
 }
 
 /// 是否为旧式散列（不含 `$`，即明文/MD5；C# 升级判据 `!Password.Contains("$")`）。
@@ -618,4 +684,55 @@ mod tests {
             "$md5+sha512$abCD12./xyZ9012Q$pO5mQ5rFhoYeCn+a6s1GhcvwqSgzbgWOuK3fC2VSaNQ1SGk5TSErph0jK5ThlAfkAbzdr9UM6Pe/xQ17Zk24Kw==",
         ),
     ];
+
+    /// 跨语言向量：由 Pek.SSO（Zig `zzig.password.hashStrong`）为口令 `New#life` 生成的 Argon2id PHC 串。
+    /// Rust 侧必须能验证（老项目读同一账号库不锁人）；且不能被任何 legacy 目标算法降级。
+    const ZIG_ARGON2ID: &str = "$argon2id$v=19$m=19456,t=2,p=1$fnyFZxi0Jkrn6lyOvCxL1Uo9s0IYhNZ9psGsV94Xh2o$zQA6P/mGggtVn5/Xf+egLIZYjlRIneC5K2JT9IVFX18";
+
+    #[test]
+    fn argon2id_from_zig_verifies_and_is_never_downgraded() {
+        assert!(is_strong_hash(ZIG_ARGON2ID));
+        // 默认提供者（sha512）与项目口径（md5+sha1）都要能验
+        assert!(verify(PASS, ZIG_ARGON2ID));
+        assert!(PasswordProvider::with_algorithm("md5+sha1")
+            .unwrap()
+            .verify(PASS, ZIG_ARGON2ID));
+        assert!(verify_strong(PASS, ZIG_ARGON2ID));
+        // 错口令 / 变体都不通过
+        assert!(!verify("New#life!", ZIG_ARGON2ID));
+        assert!(!verify("", ZIG_ARGON2ID));
+        // 强散列永不被降级
+        assert!(!needs_upgrade(ZIG_ARGON2ID));
+        assert!(!PasswordProvider::with_algorithm("md5+sha1")
+            .unwrap()
+            .needs_upgrade(ZIG_ARGON2ID));
+        let (ok, up) = verify_and_upgrade(PASS, ZIG_ARGON2ID);
+        assert!(ok && up.is_none());
+        let (ok2, up2) = verify_and_upgrade_with("md5+sha1", PASS, ZIG_ARGON2ID);
+        assert!(ok2 && up2.is_none(), "强散列不得被 verify_and_upgrade_with 降级");
+        let (ok3, up3) = verify_and_upgrade_strong(PASS, ZIG_ARGON2ID);
+        assert!(ok3 && up3.is_none());
+    }
+
+    #[test]
+    fn argon2id_hash_strong_roundtrip_and_upgrade_from_legacy() {
+        let h = hash_strong(PASS);
+        assert!(is_strong_hash(&h), "hash_strong 必须产出 $argon2id$ 前缀：{h}");
+        assert!(h.len() <= 128, "列宽 128 装得下：{}", h.len());
+        assert!(verify(PASS, &h));
+        assert!(!verify("bad-pass", &h));
+        assert!(verify_strong(PASS, &h));
+        // 旧值 → verify_and_upgrade_strong 给出新的强散列，且能验过
+        let legacy = PasswordProvider::with_algorithm("md5+sha1")
+            .unwrap()
+            .hash_with_salt(PASS, SALT);
+        let (ok, up) = verify_and_upgrade_strong(PASS, &legacy);
+        assert!(ok);
+        let nh = up.expect("旧散列应给出升级值");
+        assert!(is_strong_hash(&nh));
+        assert!(verify(PASS, &nh));
+        // 验证失败时不给升级值
+        let (ok2, up2) = verify_and_upgrade_strong("wrong", &legacy);
+        assert!(!ok2 && up2.is_none());
+    }
 }
