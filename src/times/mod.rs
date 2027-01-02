@@ -289,6 +289,24 @@ pub fn today_range() -> (NaiveDateTime, NaiveDateTime) {
     (start, end)
 }
 
+/// 最近 `days` 天（**含今天**）的本地日界区间 `[今天-(days-1) 零点, 明天零点)`（半开区间）。
+///
+/// 报表/趋势这类「最近 N 天」查询统一用它：`>= start` 且 `< end` 才不会漏掉当天最后一毫秒。
+/// `days` 夹到 `1..=3650`；`days <= 1` 时与 [`today_range`] 等价。
+///
+/// 下沉自 Pek.DeepSeekProxy `db.rs` 的三处同款写法（2027-01-02）。
+pub fn days_range(days: i64) -> (NaiveDateTime, NaiveDateTime) {
+    let days = days.clamp(1, 3650);
+    let today = chrono::Local::now().date_naive();
+    let first = today - chrono::Duration::days(days - 1);
+    let start = first.and_hms_opt(0, 0, 0).unwrap_or_default();
+    let end = today
+        .succ_opt()
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .unwrap_or(start);
+    (start, end)
+}
+
 /// 时间 → System.Text.Json 形态文本（`yyyy-MM-ddTHH:mm:ss`，100ns 精度内尾零裁剪）。
 ///
 /// 对齐 C# `System.Text.Json` 序列化 `DateTime`（本地）的输出：
@@ -416,6 +434,30 @@ mod tests {
         let last_moment = end - chrono::TimeDelta::milliseconds(1);
         assert!(last_moment >= start && last_moment < end);
         assert!(end >= end);
+
+        // 最近 N 天：左闭右开，长度正好 N 天，且右端始终是明天零点
+        for days in [1_i64, 7, 30, 365] {
+            let (start, end) = days_range(days);
+            assert_eq!(
+                end - start,
+                chrono::TimeDelta::days(days),
+                "days={days} 的区间长度应正好 {days} 天"
+            );
+            assert_eq!(end.date(), today.succ_opt().unwrap(), "右端永远是明天零点");
+            assert_eq!(
+                start.date(),
+                today - chrono::Duration::days(days - 1),
+                "左端是含今天在内的第 days 天零点"
+            );
+        }
+        // days<=1 与 today_range 等价；超界被夹到 1..=3650（不 panic）
+        assert_eq!(days_range(1), today_range());
+        assert_eq!(days_range(0), today_range());
+        assert_eq!(days_range(-5), today_range());
+        assert_eq!(
+            days_range(9_999).1 - days_range(9_999).0,
+            chrono::TimeDelta::days(3650)
+        );
     }
 
     #[test]
