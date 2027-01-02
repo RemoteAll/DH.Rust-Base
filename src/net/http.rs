@@ -514,6 +514,13 @@ pub struct HttpServerOptions {
     /// 这类接口需要数 MB —— 全局放大等于给所有路径放开攻击面，按前缀精确放开才安全。
     /// 默认空 = 全部路径用全局 `max_body_size`（行为不变）。
     pub max_body_size_by_prefix: Vec<(String, usize)>,
+    /// **在途请求体预算**（见 [`crate::net::body_budget::BodyBudget`]）：超预算的请求在**读 body 之前**
+    /// 直接拒绝（503 + `Retry-After: 1` + `{"error":"server_busy",...}`），不排队等内存。
+    ///
+    /// 预算按「声明长度」预留（拿不到长度按该路径的 body 上限预留）；租约在本次请求处理结束
+    /// （响应交给 hyper）时自动归还 —— 异常分支也不会漏。拒绝次数可从 [`BodyBudget::rejected`] 读。
+    /// 默认 `None` = 不做预算（行为不变）。
+    pub body_budget: Option<Arc<crate::net::body_budget::BodyBudget>>,
 }
 
 impl std::fmt::Debug for HttpServerOptions {
@@ -535,6 +542,10 @@ impl std::fmt::Debug for HttpServerOptions {
                 &self.plain_allow_loopback_prefixes.len(),
             )
             .field("max_body_size_by_prefix", &self.max_body_size_by_prefix)
+            .field(
+                "body_budget",
+                &self.body_budget.as_ref().map(|budget| budget.limit()),
+            )
             .finish()
     }
 }
@@ -556,6 +567,7 @@ impl Default for HttpServerOptions {
             https_redirect_port: None,
             plain_allow_loopback_prefixes: Vec::new(),
             max_body_size_by_prefix: Vec::new(),
+            body_budget: None,
         }
     }
 }
@@ -1258,6 +1270,44 @@ async fn handle_http(
             return resp.into_hyper();
         }
     }
+
+    // ③ 在途请求体预算（全局内存保险）：超预算立刻 503 + Retry-After，不读 body
+    //    租约 `_body_lease` 活到本函数返回（响应已交给 hyper）—— 异常分支也不会漏归还
+    let _body_lease = match &options.body_budget {
+        Some(budget) => {
+            // 按声明长度预留；chunked/无长度时按该路径的 body 上限预留（防 chunked 绕过）
+            let reserve = content_length
+                .map(|len| if len > usize::MAX as u64 { usize::MAX } else { len as usize })
+                .unwrap_or(body_limit);
+            match budget.try_acquire(reserve) {
+                Some(lease) => Some(lease),
+                None => {
+                    let rejects = budget.rejected();
+                    if rejects == 1 || rejects % 50 == 0 {
+                        crate::warn!(
+                            "[http] 在途请求体预算已满（上限 {} KB，已占用 {} KB），拒绝请求：{} {} 需 {} KB 累计拒绝={rejects}",
+                            budget.limit() / 1024,
+                            budget.used() / 1024,
+                            parts.method,
+                            parts.uri.path(),
+                            reserve / 1024
+                        );
+                    }
+                    return HttpResponse::json(
+                        503,
+                        serde_json::json!({
+                            "error": "server_busy",
+                            "message": "服务端正在处理过多大请求，请稍后重试"
+                        })
+                        .to_string(),
+                    )
+                    .with_header("Retry-After", "1")
+                    .into_hyper();
+                }
+            }
+        }
+        None => None,
+    };
 
     let body_bytes = match collect_body(body, body_limit).await {
         Ok(b) => b,

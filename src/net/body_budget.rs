@@ -31,6 +31,8 @@ pub struct BodyBudget {
     limit: usize,
     /// 已预留字节数
     used: AtomicUsize,
+    /// 因超预算被拒绝的累计次数（`try_acquire` 返回 `None` 的次数）
+    rejected: AtomicUsize,
 }
 
 impl BodyBudget {
@@ -39,7 +41,18 @@ impl BodyBudget {
         Self {
             limit,
             used: AtomicUsize::new(0),
+            rejected: AtomicUsize::new(0),
         }
+    }
+
+    /// 因超预算被拒绝的累计次数（`try_acquire` 返回 `None` 的次数）。
+    pub fn rejected(&self) -> usize {
+        self.rejected.load(Ordering::Relaxed)
+    }
+
+    /// 把拒绝计数清零（面板「重置全部统计」用）；不影响当前已预留字节。
+    pub fn reset_rejected(&self) {
+        self.rejected.store(0, Ordering::Relaxed);
     }
 
     /// 预算上限（字节；0 = 不限）。
@@ -77,6 +90,7 @@ impl BodyBudget {
         loop {
             let next = current.saturating_add(bytes);
             if next > self.limit {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
             match self.used.compare_exchange_weak(
@@ -156,5 +170,26 @@ mod tests {
         assert_eq!(lease.bytes(), 0);
         assert_eq!(budget.used(), 0, "不限制时不做记账");
         assert_eq!(budget.remaining(), usize::MAX);
+    }
+
+    #[test]
+    fn rejected_counts_only_over_budget_attempts_and_can_be_reset() {
+        let budget = Arc::new(BodyBudget::new(100));
+        assert_eq!(budget.rejected(), 0);
+        let lease = budget.try_acquire(80).expect("80 ≤ 100");
+        assert_eq!(budget.rejected(), 0, "准入不计入拒绝数");
+        assert!(budget.try_acquire(50).is_none(), "超预算应拒绝");
+        assert!(budget.try_acquire(50).is_none());
+        assert_eq!(budget.rejected(), 2, "每次拒绝 +1");
+        // 清零不影响当前已占用
+        budget.reset_rejected();
+        assert_eq!(budget.rejected(), 0);
+        assert_eq!(budget.used(), 80);
+        drop(lease);
+        assert_eq!(budget.used(), 0);
+        // 不限制（0）时永远不会被拒绝
+        let unlimited = Arc::new(BodyBudget::new(0));
+        let _l = unlimited.try_acquire(usize::MAX).expect("不限制");
+        assert_eq!(unlimited.rejected(), 0);
     }
 }
