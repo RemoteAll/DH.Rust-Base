@@ -9,14 +9,14 @@ Pek 生态的 Rust 基础库，对应 C# 的 **DH.NCore**：为 Rust 项目提�
 | 模块 | 说明 | 对应 DH.NCore |
 |------|------|----------------|
 | `times` | 时间戳、与 C# 兼容的时间文本格式化/解析 | `Runtime` / `Convert.Trim` 等 |
-| `io` | 文本文件读写（含 BOM 处理） | `File.ReadAllText/WriteAllText` 语义 |
+| `io` | 文本文件读写（含 BOM 处理）；**部署根解析**：`app_base_dir`（cwd 优先）、`deploy_base_dir`（**严格版**：cwd 须含同名程序）、`base_from_exe` / `deploy_base_from_exe`（星尘影子副本→源程序/向上找同名源程序） | `File.ReadAllText/WriteAllText` 语义 |
 | `sign` | 签名（SHA1 排序拼接）、随机串、MD5/SHA-256/HMAC-SHA1/HMAC-SHA256、FNV-1a | `Security` 扩展 |
 | `random` | 安全随机（OS 熵）：URL 安全令牌、十六进制短标识 | — |
 | `ratelimit` | 固定窗口限流：`CounterStore` 抽象 + `WindowLimiter` + 分片进程内 `FixedWindowStore`（首次创建过期、可注入 Redis 共享计数） | `DH.RateLimter`（计数器部分） |
 | `lock` | **键控锁** `KeyedLock`：主后端（`LockBackend` trait，谁有能力谁实现）+ 进程内 `MemoryLock` 兜底 + **故障自动降级/恢复事件**（`LockEvent`，可接告警）；非阻塞 `try_acquire`、`Drop` 即释放 | — |
 | `sync` | **锁中毒恢复**：`lock`/`read`/`write` 把 `Mutex`/`RwLock` 的 poisoned 状态转为「取回内部值 + 告警」，避免持锁线程 panic 后该能力永久不可用 | — |
 | `upload` | **分片断点上传**（纯文件系统，不依赖解压库）：`upload_received`（已收字节/续传起点）、`upload_chunk`（按 `offset` 追加，收齐后原子落盘）、`upload_abort`；单片最大不限（限总量 2GB），供面板在线升级/文件管理共用 | — |
-| `threading` | 不可重入定时器、调度器、Cron 表达式 | `NewLife.Threading`（`TimerX`/`TimerScheduler`/`Cron`） |
+| `threading` | 不可重入定时器、调度器、Cron 表达式；**`BatchQueue<T>`（攒批写队列：入队无 IO、满批/间隔攒批落库、重置作废在途批次、退出前同步刷盘、pushed·written·failed 计数）** | `NewLife.Threading`（`TimerX`/`TimerScheduler`/`Cron`） |
 | `config` | 核心设置 `Setting`，读写 `Config/Core.config`（XML）/ `Core.json`；TOML 配置 `TomlConfig<T>`（feature `toml`，含 `save_with_arrays` 数组表同步）；TOML 回写件：`toml::{merge_missing_keys, apply_type_fixes, sync_array_of_tables, backup_and_write}` + **`escape_basic`（基本字符串转义，含换行/控制字符）/ `quote_key`（不安全键加引号）** | `NewLife.Setting` / `Configuration` |
 | `logs` | 分级日志：控制台/文本文件/复合输出、全局门面与 `info!` 等宏 | `NewLife.Log`（`XTrace`/`ILog`/`TextFileLog`/`ConsoleLog`/`CompositeLog`） |
 | `text` | 通用文本：`truncate_chars`、`is_email`、`email_suffix`、`split_mail_addresses`、`mask_*` 系列（含**`mask_secret`**：首尾保留 + 中段 `****`，短值全遮）、**`mask_prefix`（前 N 位 + 调用方指定省略号）**、**`csv_cell`/`csv_row`（CSV 转义 + 公式注入防护）**、**`conn_same`（数据库连接串归一化判等：忽略大小写/段顺序/`ShowSql`）** | `ValidFormatHelper.IsEmail` / `MailHelper.GetEmailSuffix` |
@@ -24,7 +24,7 @@ Pek 生态的 Rust 基础库，对应 C# 的 **DH.NCore**：为 Rust 项目提�
 | `zip` | 极简 ZIP 打包器（store 法；内存 + 流式落盘） | — |
 | `excel` | **Excel（.xlsx）读写**（feature `excel`）：`Sheet`（标题/表头/数据/末尾说明）+ `build`/`build_to_file` 导出、`read` 读回（浮点整型归整、空整行剔除）、`column_index` 按表头名称匹配列、`cell` 安全取值；纯 Rust（`rust_xlsxwriter` + `calamine`），可 zig 交叉编 musl | — |
 | `sys` | 系统信息与进程管理：磁盘过滤/网卡流量（第一批）；进程管理/指标采集/机器事实（第二批，[`process`/`monitor`/`machine`]） | — |
-| `net` | 网络内核：HTTP 服务端/客户端、WebSocket（文本/二进制、可选服务端 Ping 保活与慢消费者断开）、RPC、**HTTP 控制器（MVC 风格动作分发 + 视图约定）与静态文件服务（目录/嵌入/SPA 回退）**、TCP 探活（`tcp_check`/`split_host_port`，零依赖）；**`Ctx` 取值：`form_value_ci` / `query_value` / `value_ci`（表单优先、键名大小写不敏感）**（feature `net`）；**`net::sse`（SSE 读写基础件，零依赖无条件可用）：`SseBuffer` 按行切分半包 + `data_of`/`json_of` 解析 + `frame`/`event_frame`/`json_frame`/`event_json_frame`/`done_frame` 帧构造 + `push_*` 复用缓冲** | `Http` / `Net` / `Remoting`（部分）/ `MapController` / `MapEmbedded` |
+| `net` | 网络内核：HTTP 服务端/客户端、WebSocket（文本/二进制、可选服务端 Ping 保活与慢消费者断开）、RPC、**HTTP 控制器（MVC 风格动作分发 + 视图约定）与静态文件服务（目录/嵌入/SPA 回退）**、TCP 探活（`tcp_check`/`split_host_port`，零依赖）；**`Ctx` 取值：`form_value_ci` / `query_value` / `value_ci`（表单优先、键名大小写不敏感）**（feature `net`）；**`net::sse`（SSE 读写基础件，零依赖无条件可用）：`SseBuffer` 按行切分半包 + `data_of`/`json_of` 解析 + `frame`/`event_frame`/`json_frame`/`event_json_frame`/`done_frame` 帧构造 + `push_*` 复用缓冲**；**`net::tail_capture::TailCapture`（流式响应**尾部**滚动捕获：只保留最后 N 字节，`Bytes::slice` 零拷贝裁剪）** | `Http` / `Net` / `Remoting`（部分）/ `MapController` / `MapEmbedded` |
 | `stun` | STUN 服务（RFC 5389 Binding；feature `stun`，`net` 自动包含） | — |
 | `wecom` | 企业微信机器人（Webhook 推送：文本/Markdown/Markdown V2 + 响应解析；feature `http-client`，https 需 `http-tls`） | `Pek.WebHook`（`WeChatWorkRobot`） |
 | `dingtalk` | 钉钉群机器人（Webhook 推送：text/markdown + **「加签」** `signed_url`/`sign` + 响应解析；feature `http-client`） | `Pek.WebHook`（钉钉机器人） |
@@ -268,6 +268,9 @@ dhrust::logs::use_console_options(true, true);
 
 **base 一律用 `dhrust::io::app_base_dir(&["XXX_BASE"])` 解析**：环境变量 → `<root>/bin/<exe>` 的上级 →
 非影子 exe 目录 → 工作目录。**不要**用 `std::env::current_dir()` 当部署根。
+
+**严格版 `deploy_base_dir(&["XXX_BASE"])`**：cwd **必须含同名程序**才采纳（程序可能被人从别的目录手动启动），
+再做「影子副本 → 源程序 / 向上找同名源程序（`shadow/<Job>/<exe>`）」；代理/面板这类可手动执行的服务用它。
 
 **为什么必须跳过影子目录**：星尘（StarAgent）影子模式运行 `shadow/<名>-<hash>/<exe>`，重启即轮换删除；
 base 若落在影子里，日志与数据库会**每次重启整批消失**。`is_shadow_dir()` 判定任意一段路径名为 `shadow`。

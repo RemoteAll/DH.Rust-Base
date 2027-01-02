@@ -85,6 +85,8 @@ hyper = { version = "1", features = ["http1", "server", "client"], optional = tr
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 # 响应体工具
 http-body-util = { version = "0.1", optional = true }
+# 零拷贝字节块（`net::tail_capture` 尾部滚动捕获用；hyper 已间接引入同一 crate，不增加下载量）
+bytes = { version = "1", optional = true }
 # 响应压缩（gzip；net 特性内建——面板 HTML/JSON 轮询出网流量削减；
 # 纯 Rust 后端（miniz_oxide），可全平台 zig 交叉编译）
 flate2 = { version = "1", default-features = false, features = ["rust_backend"], optional = true }
@@ -182,7 +184,7 @@ http-tls = [
     "dep:rustls-pemfile",
 ]
 # 网络内核（DHDeploy.Agent Rust 迁移；选型与红线见 DHDeploy 仓库 Doc/网络层选型复核.md）
-net = ["http-client", "dep:fastwebsockets", "stun", "dep:flate2"]
+net = ["http-client", "dep:fastwebsockets", "stun", "dep:flate2", "dep:bytes"]
 # 日志门面桥接：`log` 门面 → dhrust::logs（业务代码用 log::info! 的场合）
 log-bridge = ["dep:log"]
 # 日志门面桥接：`tracing` 门面 → dhrust::logs（引掣如 rmqtt 用 tracing::info!）

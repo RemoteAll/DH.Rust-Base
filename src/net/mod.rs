@@ -58,6 +58,12 @@ pub mod panel_cert;
 pub mod reply;
 #[cfg(feature = "net")]
 pub mod router;
+/// 流式响应的**尾部**滚动捕获（只保留最后 N 字节；`Bytes::slice` 零拷贝裁剪）。
+///
+/// 收编 Pek.DeepSeekProxy `proxy::TailCapture`（2026-12-29）：代理/中转类服务
+/// 「边转发边解析流尾」的通用数据结构（`usage` 这类字段只在最后一个 chunk）。
+#[cfg(feature = "net")]
+pub mod tail_capture;
 #[cfg(feature = "net")]
 pub mod rpc;
 #[cfg(feature = "net")]

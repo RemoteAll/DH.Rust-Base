@@ -827,6 +827,161 @@ pub fn deploy_root_from_bin(path: &Path) -> Option<PathBuf> {
     Some(root.to_path_buf())
 }
 
+// ————— 部署根解析·严格版（2026-12-29 下沉：Pek.DeepSeekProxy `settings::base_dir`）—————
+
+/// 由可执行文件路径推断**真实部署根**（[`deploy_base_dir`] 的可测部分，不读环境变量与工作目录）。
+///
+/// 顺序：
+/// 1. 星尘影子副本 → [`crate::upgrade::actual_program`] 给出的**源程序**所在目录；
+/// 2. 向上找「哪个目录里放着同名源程序」——覆盖 `shadow/<程序>` 与 `shadow/<Job>/<程序>` 两种布局；
+/// 3. 影子目录形态 `<前缀>/shadow/<名>-<hash>/...` → 去掉 `shadow/<...>` 取实际目录。
+///
+/// 与 [`base_from_exe`] 的区别：`base_from_exe` 只看**路径形态**（`bin/`、`shadow/<名>-<hash>`），
+/// 本函数还会**看磁盘**（同名源程序是否真的存在），用于「影子副本与源程序不在同一父目录」的部署。
+///
+/// # 参数
+/// - `exe`：可执行文件路径（通常 `std::env::current_exe()`）。
+///
+/// # 返回值
+/// 源程序所在目录；找不到（说明当前就是源程序本身、且没有上层同名文件）时返回 `None`。
+pub fn deploy_base_from_exe(exe: &Path) -> Option<PathBuf> {
+    // ① 公共库的精确推断（影子副本 → 源程序）
+    let real = crate::upgrade::actual_program(exe, None);
+    if real != exe && real.is_file() {
+        if let Some(parent) = real.parent() {
+            return Some(parent.to_path_buf());
+        }
+    }
+
+    // ② 兜底：向上找「哪个目录里放着同名源程序」
+    if let Some(name) = exe.file_name() {
+        let mut cursor = exe.parent();
+        while let Some(dir) = cursor {
+            let candidate = dir.join(name);
+            if candidate.as_path() != exe && candidate.is_file() {
+                return Some(dir.to_path_buf());
+            }
+            cursor = dir.parent();
+        }
+    }
+
+    // ③ 影子目录形态（`shadow/<名>-<hash>/`）：直接退回实际目录
+    crate::upgrade::strip_shadow_dir(exe)
+}
+
+/// **部署根解析（严格版）**：只采纳「确实像部署根」的目录，宁缺毋滥。
+///
+/// 顺序：
+/// 1. 环境变量（按序，非空；落在影子目录的一律去掉 `shadow/<...>` 段）；
+/// 2. **进程工作目录**——仅当「该目录下确实放着同名程序」才采纳（星尘 `WorkingDirectory` = 部署根，
+///    是最可靠的现成信息；但运维可能从任意目录启动，那种 cwd 不能当部署根）；
+/// 3. [`deploy_base_from_exe`]（影子副本 → 源程序 / 向上找同名源程序 / 影子形态上溯）；
+/// 4. 回退 [`exe_dir`]。
+///
+/// 与 [`app_base_dir`] 的区别：`app_base_dir` **无条件**采纳 cwd；本函数要求 cwd 里能看见同名程序。
+/// 适用于「程序可能被人从别的目录手动启动」的场景（面板 / 代理这类服务）。
+///
+/// # 参数
+/// - `env_names`：按序探测的环境变量名（如 `&["PEK_PROXY_BASE"]`）。
+///
+/// # 返回值
+/// 部署根目录（词法归一；不做写权限检查）。
+pub fn deploy_base_dir(env_names: &[&str]) -> PathBuf {
+    // ① 显式指定（注册星尘时写进 Environments / 部署脚本传入）——最可信
+    for name in env_names {
+        if let Ok(value) = std::env::var(name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                let path = Path::new(trimmed);
+                return crate::upgrade::strip_shadow_dir(path)
+                    .unwrap_or_else(|| path.to_path_buf());
+            }
+        }
+    }
+
+    let exe = std::env::current_exe().unwrap_or_default();
+    let exe_name = exe.file_name().map(|n| n.to_os_string());
+
+    // ② 进程工作目录：要求「该目录下确实放着同名程序」才采纳
+    if let (Ok(cwd), Some(name)) = (std::env::current_dir(), exe_name.as_ref()) {
+        let candidate = cwd.join(name);
+        if candidate.is_file() {
+            return crate::upgrade::strip_shadow_dir(&cwd).unwrap_or(cwd);
+        }
+    }
+
+    // ③ 按 exe 路径推断源程序所在目录
+    let from_exe = deploy_base_from_exe(&exe).unwrap_or_else(exe_dir);
+    crate::upgrade::strip_shadow_dir(&from_exe).unwrap_or(from_exe)
+}
+
+#[cfg(test)]
+mod deploy_base_tests {
+    use super::*;
+
+    /// 造一份「部署根/<exe_rel>」目录树（`<部署根>` 下放一份同名源程序）
+    fn temp_deploy(tag: &str, exe_rel: &str) -> (PathBuf, PathBuf) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "dhrust_deploy_{tag}_{}_{stamp}",
+            std::process::id()
+        ));
+        let deploy = root.join("zzz.example.com");
+        std::fs::create_dir_all(&deploy).unwrap();
+        std::fs::write(deploy.join("svc"), b"src").unwrap();
+        let shadow_exe = deploy.join(exe_rel);
+        std::fs::create_dir_all(shadow_exe.parent().unwrap()).unwrap();
+        std::fs::write(&shadow_exe, b"shadow").unwrap();
+        (root, shadow_exe)
+    }
+
+    /// 星尘影子（Mode=11）：`<部署根>/shadow/<Job>/<程序>` → 部署根
+    #[test]
+    fn deploy_base_from_exe_lifts_shadow_job_dir() {
+        let (root, exe) = temp_deploy("job", "shadow/Job1/svc");
+        let expected = exe.parent().unwrap().parent().unwrap().parent().unwrap();
+        let base = deploy_base_from_exe(&exe).expect("影子副本必须能推断出源目录");
+        assert_eq!(base, expected.to_path_buf());
+        assert!(base.join("svc").is_file(), "源程序应在推断出的目录里");
+        assert_ne!(base, exe.parent().unwrap().to_path_buf(), "绝不能落回影子目录");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 老布局：`<部署根>/shadow/<程序>` → 部署根
+    #[test]
+    fn deploy_base_from_exe_lifts_flat_shadow_dir() {
+        let (root, exe) = temp_deploy("flat", "shadow/svc");
+        let expected = exe.parent().unwrap().parent().unwrap();
+        let base = deploy_base_from_exe(&exe).expect("影子副本必须能推断出源目录");
+        assert_eq!(base, expected.to_path_buf());
+        assert_ne!(base, exe.parent().unwrap().to_path_buf(), "绝不能落回影子目录");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 非影子（当前就是源程序本身、上层没有同名文件）→ `None`（交给调用方回退 `exe_dir()`）
+    #[test]
+    fn deploy_base_from_exe_none_for_plain_run() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "dhrust_deploy_plain_{}_{stamp}",
+            std::process::id()
+        ));
+        let deploy = root.join("deploy");
+        std::fs::create_dir_all(&deploy).unwrap();
+        let exe = deploy.join("svc");
+        std::fs::write(&exe, b"src").unwrap();
+
+        assert!(deploy_base_from_exe(&exe).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 // ————— 安全替换（2026-10-03 下沉：Pek.RAgent deploy 的“运行中文件替换”语义；2026-10-09 收编三处消费方统一）—————
 
 /// 替换文件（可处理“目标被占用（运行中）”场景）。
