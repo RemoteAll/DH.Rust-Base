@@ -15,6 +15,8 @@
 //!   （写 TOML + 旧文件改名 `.json.bak`，各项目无需写迁移代码）。需要运维手工改的配置用它。
 //! - [`TomlConfigStore<T>`]（`feature = "toml"`）：在 `TomlConfig<T>` 之上补上**共享快照 + 文件句柄**
 //!   的常用编排（打开/保存/热加载/纯内存模式/后台热加载监视/串行原子更新），供服务 Facade 直接复用。
+//! - [`SharedSnapshot<T>`]：**拉模式**快照槽（`Arc<T>` 共享 + 文件检查节流）：热路径零深拷贝、
+//!   最多每 `interval_ms` 检查一次文件；与 `ConfigWatcher`（后台线程推模式）互补。
 //! - Rust 读取 C# 写的配置文件、C# 读取 Rust 写的配置文件均保持兼容。
 //!
 //! # 示例
@@ -33,6 +35,7 @@ mod file_watch;
 mod hot;
 mod json;
 mod setting;
+mod snapshot;
 mod xml;
 
 #[cfg(feature = "toml")]
@@ -53,4 +56,5 @@ pub use file_config::{
 pub use file_watch::{FileChange, FileWatcher};
 pub use hot::{ConfigWatcher, DerivedConfig, SharedConfig, DEFAULT_POLL_INTERVAL};
 pub use setting::{ConfigError, Setting};
+pub use snapshot::SharedSnapshot;
 pub use xml::{read_to_json as read_xml_to_json, replace_root_section, upsert_root_values};

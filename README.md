@@ -208,6 +208,23 @@ let entries: Vec<serde_json::Value> = /* 序列化后的数组条目 */;
 cfg.save_with_arrays(&[("Data", &entries)])?;
 ```
 
+### 拉模式快照槽（`SharedSnapshot<T>`）
+
+高频读路径（每个请求都要读配置 / 白名单）用的 `Arc<T>` 快照：读只加一次读锁取 `Arc` 克隆，
+文件检查**最多每 `interval_ms` 一次**（`0` = 每次都查），`loader` 返回 `None` 表示没变化 → 复用旧 `Arc`。
+**不启后台线程**（与 `ConfigWatcher` 的 3 秒推模式互补：没请求就没有任何 `stat`）。
+
+```rust
+use dhrust::config::SharedSnapshot;
+
+let snap = SharedSnapshot::new(initial_allow_list, 500);
+let list = snap.throttled_refresh(|| reload_if_file_changed()); // 热路径
+let now  = snap.refresh(|| reload_if_file_changed());          // 低频：立即检查
+snap.publish(new_list);                                       // 保存后立即生效
+```
+
+消费方：`DH.CentralControl` 的 `ConfigStore`（`CentralControl.toml`）与 `SettingsStore`（`Settings.config` 白名单）。
+
 ## 文本（text）
 
 ```rust
